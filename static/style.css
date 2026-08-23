@@ -234,10 +234,22 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
 }
 .set-diagram .frame-label {
   font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  fill: var(--muted);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  paint-order: stroke;
+  stroke: var(--panel-bg-raised);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+.set-diagram .op-glyph {
+  font-family: var(--mono);
+  font-weight: 500;
+  text-anchor: middle;
+  dominant-baseline: central;
+  paint-order: stroke;
+  stroke: var(--panel-bg-raised);
+  stroke-width: 3px;
+  stroke-linejoin: round;
 }
 
 .node {

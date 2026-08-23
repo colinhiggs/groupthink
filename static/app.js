@@ -222,41 +222,89 @@ function updateTextRepresentation() {
 }
 
 
-// --- visual diagram (nested, overlapping rounded rectangles) -----------------
+// --- visual diagram (treemap: nested, tiled rounded rectangles) --------------
 //
-// Geometry is exact axis-aligned rectangle math, done up front in JS — no SVG
-// mask tricks. Three passes:
+// Sets no longer overlap. Every branch of the expression is a rounded rectangle
+// captioned top-left with its own set-theory text, and its operands tile the
+// space inside it — so nesting and structure carry the meaning that overlapping
+// geometry used to. The operations are stated three ways instead of being
+// implied by the shapes: in the caption, by the operator glyph drawn in the
+// gutter between operands, and by the branch's border colour.
 //
-//   1. layoutTree()     turns the expression tree into a "positioned tree":
-//                       every leaf gets an {x,y,w,h} rect in a shared frame,
-//                       and every *nested* op node additionally gets a `frame`
-//                       rect — the larger containing rectangle that denotes
-//                       bracketing, drawn around that sub-expression's own
-//                       diagram exactly where the text form would show parens.
+// Two passes:
 //
-//   2. computeRegions() walks the positioned tree and returns the exact
-//                       rectangle fragments of the resulting set: real
-//                       intersection rects for "intersect", and the standard
-//                       rectangle-subtraction decomposition (up to 4 pieces)
-//                       for "minus", so a subtraction leaves a genuine gap.
+//   1. measureTree()  bottom-up. Each node reports the natural size it needs.
+//                     A branch stacks its operands along one axis — alternating
+//                     row/column by depth, which keeps deep trees from growing
+//                     into a long thin strip — and widens itself if its caption
+//                     is longer than the operands it describes.
 //
-//   3. render           fragments are drawn as *sharp* rects inside a clipPath
-//                       built from the source rectangles' rounded outlines.
-//                       Outer edges therefore follow the rounded corners while
-//                       internal cut edges stay crisp — which is what makes a
-//                       bite read as a bite. A single opacity is applied to the
-//                       whole group, so overlapping union pieces never stack
-//                       into a darker patch.
+//   2. placeTree()    top-down. Each branch hands its operands the space it
+//                     actually got, split along the tiling axis in proportion to
+//                     their natural sizes and stretched to fill across it. Tiles
+//                     therefore abut exactly, with no gaps and no overlap.
+//
+// What a tiling cannot show is the *result*: with overlap, the filled region was
+// literally the answer. Here the operands of a subtraction are instead hatched
+// and dimmed to mark them as removed, and everything else reads as contributing.
 
-const MAX_DIAGRAM_DEPTH = 3; // op-nesting levels; beyond this the picture stops being legible
+const MAX_DIAGRAM_DEPTH = 5; // op-nesting levels; beyond this the tiles get too small to caption
 
-// Sizes are derived from position in the expression tree, and the horizontal
-// and vertical factors differ deliberately so rectangles vary on both axes.
-const BASE_W = 158, BASE_H = 74;
-const DEPTH_SCALE_X = 0.90, DEPTH_SCALE_Y = 0.84; // deeper in the tree => smaller
-const SUBTRACT_SCALE_X = 0.62, SUBTRACT_SCALE_Y = 0.58; // operands being subtracted are drawn smaller
-const FRAME_PAD = 15, FRAME_LABEL_H = 17;
-const CORNER_R = 9, FRAME_R = 14;
+const LEAF_H = 48;            // natural height of a leaf tile
+const LEAF_MIN_W = 104;
+const LEAF_FS = 12.5;
+const LEAF_PAD_X = 11;
+const MAX_LEAF_CHARS = 24;
+
+const TILE_PAD = 12;          // padding inside a branch rectangle
+const TILE_GAP = 26;          // gutter between siblings, sized to hold an operator glyph
+const CAPTION_H = 21;
+const OP_GLYPH_FS = 14;
+const CORNER_R = 8, FRAME_R = 13;
+const FRAME_LABEL_FS = 10.5, FRAME_LABEL_PAD_X = 12;
+const MAX_OPERAND_CHARS = 16; // leaf names in a branch caption are shortened to this
+
+// --- branch captions --------------------------------------------------------
+// Every branch (op node) is captioned with a short text form of its own
+// expression. Nested branches are referred to by a one-letter name rather than
+// being inlined, so a caption never restates the whole tree — the named branch
+// is drawn as its own rectangle right there in the picture.
+
+const OP_SYMBOL = { union: "∪", intersect: "∩", minus: "∖" };
+const OP_COLOR_VAR = { union: "var(--union)", intersect: "var(--intersect)", minus: "var(--minus)" };
+const BRANCH_NAMES = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const ROOT_NAME = "Result";
+
+// Depth-first, so names run A, B, C… in reading order down the diagram.
+function nameBranches(root) {
+  const names = {};
+  let i = 0;
+  const visit = node => {
+    if (node.type !== "op") return;
+    if (node !== root) names[node.id] = BRANCH_NAMES[i++ % BRANCH_NAMES.length];
+    node.children.forEach(visit);
+  };
+  visit(root);
+  if (root.type === "op") names[root.id] = ROOT_NAME;
+  return names;
+}
+
+function operandText(node, names) {
+  return node.type === "op" ? names[node.id] : truncate(nodeLabel(node), MAX_OPERAND_CHARS);
+}
+
+function branchCaption(node, names) {
+  const joiner = ` ${OP_SYMBOL[node.op]} `;
+  return `${names[node.id]} = ${node.children.map(c => operandText(c, names)).join(joiner)}`;
+}
+
+function monoTextWidth(text, fontSize) {
+  return text.length * fontSize * 0.6;
+}
+
+function sansTextWidth(text, fontSize) {
+  return text.length * fontSize * 0.55;
+}
 
 function leafKey(node) {
   return node.type === "group" ? `g:${node.dn}` : `r:${node.filter}`;
@@ -275,245 +323,109 @@ function opDepth(node) {
   return 1 + Math.max(...node.children.map(opDepth));
 }
 
-// Width and height use different cycles of the sibling index, so a rectangle's
-// aspect ratio changes with its place in the tree rather than just its scale.
-function leafSize(depth, index) {
-  const wVar = 1 + 0.18 * ((index % 3) - 1);
-  const hVar = 1 + 0.15 * (((index + 1) % 3) - 1);
+// --- pass 1: measure --------------------------------------------------------
+// Bottom-up. Returns the natural size of each subtree plus the tiling axis its
+// operands will use, which pass 2 needs.
+
+function measureTree(node, names, depth = 0) {
+  if (node.type !== "op") {
+    const text = truncate(nodeLabel(node), MAX_LEAF_CHARS);
+    return {
+      node, text, isLeaf: true,
+      w: Math.max(LEAF_MIN_W, sansTextWidth(text, LEAF_FS) + LEAF_PAD_X * 2),
+      h: LEAF_H,
+    };
+  }
+
+  // Alternate the tiling axis by depth: a tree that always split the same way
+  // would grow into an unreadable strip.
+  const horizontal = depth % 2 === 0;
+  const kids = node.children.map(c => measureTree(c, names, depth + 1));
+  const gaps = TILE_GAP * (kids.length - 1);
+
+  const sumW = kids.reduce((s, k) => s + k.w, 0);
+  const sumH = kids.reduce((s, k) => s + k.h, 0);
+  const innerW = horizontal ? sumW + gaps : Math.max(...kids.map(k => k.w));
+  const innerH = horizontal ? Math.max(...kids.map(k => k.h)) : sumH + gaps;
+
+  const caption = branchCaption(node, names);
+  const captionW = monoTextWidth(caption, FRAME_LABEL_FS) + FRAME_LABEL_PAD_X * 2;
+
   return {
-    w: BASE_W * Math.pow(DEPTH_SCALE_X, depth) * wVar,
-    h: BASE_H * Math.pow(DEPTH_SCALE_Y, depth) * hVar,
+    node, kids, horizontal, caption, op: node.op,
+    w: Math.max(innerW + TILE_PAD * 2, captionW),
+    h: innerH + TILE_PAD * 2 + CAPTION_H,
   };
 }
 
-// --- rectangle math ---------------------------------------------------------
+// --- pass 2: place ----------------------------------------------------------
+// Top-down. Each node is handed the rectangle it actually occupies — which may
+// be larger than its natural size, because a parent stretches its operands to
+// fill. Collects flat draw lists rather than building another tree.
 
-function rectIntersect(a, b) {
-  const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y);
-  const x2 = Math.min(a.x + a.w, b.x + b.w), y2 = Math.min(a.y + a.h, b.y + b.h);
-  if (x2 <= x || y2 <= y) return null;
-  return { x, y, w: x2 - x, h: y2 - y };
-}
-
-// a minus b, as up to 4 rectangles exactly tiling the remainder of a.
-function subtractRectFromRect(a, b) {
-  const i = rectIntersect(a, b);
-  if (!i) return [a];
-  const pieces = [];
-  if (i.y > a.y) pieces.push({ x: a.x, y: a.y, w: a.w, h: i.y - a.y });
-  if (i.y + i.h < a.y + a.h) pieces.push({ x: a.x, y: i.y + i.h, w: a.w, h: (a.y + a.h) - (i.y + i.h) });
-  if (i.x > a.x) pieces.push({ x: a.x, y: i.y, w: i.x - a.x, h: i.h });
-  if (i.x + i.w < a.x + a.w) pieces.push({ x: i.x + i.w, y: i.y, w: (a.x + a.w) - (i.x + i.w), h: i.h });
-  return pieces.filter(p => p.w > 0.01 && p.h > 0.01);
-}
-
-// --- positioned-tree helpers ------------------------------------------------
-
-function translateTree(node, dx, dy) {
-  if (node.type === "op") {
-    const t = { ...node, children: node.children.map(c => translateTree(c, dx, dy)) };
-    if (node.frame) t.frame = { x: node.frame.x + dx, y: node.frame.y + dy, w: node.frame.w, h: node.frame.h };
-    return t;
-  }
-  return { ...node, rect: { x: node.rect.x + dx, y: node.rect.y + dy, w: node.rect.w, h: node.rect.h } };
-}
-
-function scaleTreeXY(node, fx, fy) {
-  const s = r => ({ x: r.x * fx, y: r.y * fy, w: r.w * fx, h: r.h * fy });
-  if (node.type === "op") {
-    const t = { ...node, children: node.children.map(c => scaleTreeXY(c, fx, fy)) };
-    if (node.frame) t.frame = s(node.frame);
-    return t;
-  }
-  return { ...node, rect: s(node.rect) };
-}
-
-function boundsOfForest(nodes) {
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  const take = r => {
-    minX = Math.min(minX, r.x); minY = Math.min(minY, r.y);
-    maxX = Math.max(maxX, r.x + r.w); maxY = Math.max(maxY, r.y + r.h);
-  };
-  const visit = n => {
-    if (n.type === "op") {
-      if (n.frame) take(n.frame);
-      n.children.forEach(visit);
-      return;
-    }
-    take(n.rect);
-  };
-  nodes.forEach(visit);
-  return { minX, minY, maxX, maxY };
-}
-
-// Wrap a laid-out sub-expression in its bracketing frame: a larger rectangle
-// containing that sub-expression's whole diagram.
-function frameWrap(cl) {
-  const w = cl.w + FRAME_PAD * 2;
-  const h = cl.h + FRAME_PAD * 2 + FRAME_LABEL_H;
-  const inner = translateTree(cl.node, FRAME_PAD, FRAME_PAD + FRAME_LABEL_H);
-  return { w, h, node: { ...inner, frame: { x: 0, y: 0, w, h } } };
-}
-
-// --- layout -----------------------------------------------------------------
-// Returns { w, h, node } with every rect resolved into this subtree's own
-// local 0..w / 0..h frame.
-
-function layoutTree(node, depth = 0, index = 0) {
-  if (node.type !== "op") {
-    const { w, h } = leafSize(depth, index);
-    return { w, h, node: { ...node, rect: { x: 0, y: 0, w, h } } };
+function placeTree(m, x, y, w, h, excluded, out) {
+  if (m.isLeaf) {
+    out.leaves.push({ node: m.node, text: m.text, rect: { x, y, w, h }, excluded });
+    return;
   }
 
-  // Lay out each child, bracketing any child that is itself an expression.
-  let childLayouts = node.children.map((c, i) => {
-    const cl = layoutTree(c, depth + 1, i);
-    return c.type === "op" ? frameWrap(cl) : cl;
-  });
+  out.frames.push({ rect: { x, y, w, h }, op: m.op, caption: m.caption, excluded });
 
-  // Operands after the first in a subtraction are drawn smaller, so they read
-  // as taking a bite out of the left-hand set rather than engulfing it.
-  if (node.op === "minus") {
-    childLayouts = childLayouts.map((cl, i) => {
-      if (i === 0) return cl;
-      return {
-        w: cl.w * SUBTRACT_SCALE_X,
-        h: cl.h * SUBTRACT_SCALE_Y,
-        node: scaleTreeXY(cl.node, SUBTRACT_SCALE_X, SUBTRACT_SCALE_Y),
-      };
-    });
-  }
+  const innerX = x + TILE_PAD;
+  const innerY = y + TILE_PAD + CAPTION_H;
+  const innerW = w - TILE_PAD * 2;
+  const innerH = h - TILE_PAD * 2 - CAPTION_H;
 
-  let placed;
-  if (node.op === "minus") {
-    const anchor = childLayouts[0];
-    const rest = childLayouts.slice(1);
-    placed = [anchor.node];
-    // Bite from an edge, not the middle: a subtracted rect straddling the
-    // anchor's boundary cuts a notch out of it, which reads as "minus".
-    // Centring it inside would leave a donut, which reads as a hole in a set
-    // rather than a chunk taken off it.
-    const INSIDE = 0.55; // fraction of the subtracted rect that sits inside the anchor
-    const SIDES = ["right", "bottom", "top", "left"];
-    rest.forEach((r, i) => {
-      const side = SIDES[i % SIDES.length];
-      let dx, dy;
-      if (side === "right") {
-        dx = anchor.w - r.w * INSIDE;
-        dy = (anchor.h - r.h) / 2;
-      } else if (side === "bottom") {
-        dx = (anchor.w - r.w) / 2;
-        dy = anchor.h - r.h * INSIDE;
-      } else if (side === "top") {
-        dx = (anchor.w - r.w) / 2;
-        dy = -r.h * (1 - INSIDE);
-      } else {
-        dx = -r.w * (1 - INSIDE);
-        dy = (anchor.h - r.h) / 2;
-      }
-      placed.push(translateTree(r.node, dx, dy));
-    });
-  } else {
-    // union / intersect: a row where each child overlaps the previous one.
-    // intersect overlaps harder and centre-aligns, so the shared band is
-    // always non-empty and reads clearly as "in common with".
-    const overlapFrac = node.op === "union" ? 0.28 : 0.50;
-    const maxH = Math.max(...childLayouts.map(c => c.h));
-    let cursorX = 0;
-    placed = childLayouts.map((c, i) => {
-      const centred = (maxH - c.h) / 2;
-      const dy = node.op === "intersect" ? centred : centred + (i % 2 === 0 ? -1 : 1) * maxH * 0.10;
-      const t = translateTree(c.node, cursorX, dy);
-      cursorX += c.w * (1 - overlapFrac);
-      return t;
-    });
-  }
+  const n = m.kids.length;
+  const avail = (m.horizontal ? innerW : innerH) - TILE_GAP * (n - 1);
+  const natural = m.kids.map(k => (m.horizontal ? k.w : k.h));
+  const total = natural.reduce((s, v) => s + v, 0) || 1;
 
-  const { minX, minY, maxX, maxY } = boundsOfForest(placed);
-  const normalized = placed.map(t => translateTree(t, -minX, -minY));
-  return { w: maxX - minX, h: maxY - minY, node: { type: "op", op: node.op, children: normalized } };
-}
+  let cursor = m.horizontal ? innerX : innerY;
+  m.kids.forEach((k, i) => {
+    const span = avail * (natural[i] / total);
+    // In a subtraction every operand after the first is being removed, and so
+    // is everything nested inside it.
+    const kidExcluded = excluded || (m.op === "minus" && i > 0);
 
-// --- resulting region -------------------------------------------------------
-// Exact rectangle fragments, each tagged with the leaves that contributed.
+    placeTree(
+      k,
+      m.horizontal ? cursor : innerX,
+      m.horizontal ? innerY : cursor,
+      m.horizontal ? span : innerW,
+      m.horizontal ? innerH : span,
+      kidExcluded, out,
+    );
+    cursor += span;
 
-function computeRegions(node) {
-  if (node.type !== "op") {
-    return [{ rect: node.rect, sources: [leafKey(node)] }];
-  }
-  if (node.op === "union") {
-    return node.children.flatMap(computeRegions);
-  }
-  if (node.op === "intersect") {
-    let acc = computeRegions(node.children[0]);
-    for (let i = 1; i < node.children.length; i++) {
-      const next = computeRegions(node.children[i]);
-      const merged = [];
-      acc.forEach(a => next.forEach(b => {
-        const ix = rectIntersect(a.rect, b.rect);
-        if (ix) merged.push({ rect: ix, sources: [...a.sources, ...b.sources] });
-      }));
-      acc = merged;
-    }
-    return acc;
-  }
-  if (node.op === "minus") {
-    let acc = computeRegions(node.children[0]);
-    for (let i = 1; i < node.children.length; i++) {
-      const sub = computeRegions(node.children[i]);
-      const next = [];
-      acc.forEach(a => {
-        let pieces = [a.rect];
-        sub.forEach(s => { pieces = pieces.flatMap(p => subtractRectFromRect(p, s.rect)); });
-        pieces.forEach(p => next.push({ rect: p, sources: a.sources }));
+    if (i < n - 1) {
+      out.glyphs.push({
+        op: m.op,
+        x: m.horizontal ? cursor + TILE_GAP / 2 : innerX + innerW / 2,
+        y: m.horizontal ? innerY + innerH / 2 : cursor + TILE_GAP / 2,
       });
-      acc = next;
+      cursor += TILE_GAP;
     }
-    return acc;
-  }
-  throw new Error(`Unknown op: ${node.op}`);
-}
-
-// --- colour -----------------------------------------------------------------
-
-function hexToRgb(hex) {
-  const n = parseInt(hex.slice(1), 16);
-  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
-}
-
-function blendColor(sources) {
-  const colors = [...new Set(sources)].map(k => hexToRgb(leafColor(k)));
-  const avg = c => Math.round(colors.reduce((s, rgb) => s + rgb[c], 0) / colors.length);
-  return `rgb(${avg("r")}, ${avg("g")}, ${avg("b")})`;
-}
-
-// --- collection -------------------------------------------------------------
-
-function collectLeafOccurrences(node, out) {
-  if (node.type === "op") { node.children.forEach(c => collectLeafOccurrences(c, out)); return; }
-  out.push(node);
-}
-
-function collectFrames(node, out) {
-  if (node.type !== "op") return;
-  if (node.frame) out.push({ frame: node.frame, op: node.op });
-  node.children.forEach(c => collectFrames(c, out));
+  });
 }
 
 // --- rendering --------------------------------------------------------------
 
 function roundedRectSvg(r, radius, extra = "") {
   const rx = Math.min(radius, r.w / 3, r.h / 3);
-  return `<rect x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" rx="${rx}" ry="${rx}" ${extra}/>`;
+  return `<rect x="${r.x.toFixed(1)}" y="${r.y.toFixed(1)}" width="${r.w.toFixed(1)}" ` +
+    `height="${r.h.toFixed(1)}" rx="${rx.toFixed(1)}" ry="${rx.toFixed(1)}" ${extra}/>`;
 }
 
-function sharpRectSvg(r, extra = "") {
-  return `<rect x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" ${extra}/>`;
-}
-
-function fitLabel(text, boxW, fontSize) {
-  const maxChars = Math.max(3, Math.floor(boxW / (fontSize * 0.58)));
+function truncate(text, maxChars) {
   return text.length > maxChars ? text.slice(0, maxChars - 1) + "…" : text;
+}
+
+// Shrink a caption to fit its box before resorting to an ellipsis: a tile that
+// got squeezed still deserves a readable label if one will fit at all.
+function fitCaption(text, boxW, maxFs, charRatio) {
+  const fs = Math.max(8, Math.min(maxFs, boxW / (text.length * charRatio)));
+  return { fs, text: truncate(text, Math.max(3, Math.floor(boxW / (fs * charRatio)))) };
 }
 
 function updateVisualDiagram() {
@@ -533,69 +445,70 @@ function updateVisualDiagram() {
   if (depth > MAX_DIAGRAM_DEPTH) {
     container.innerHTML =
       `<p class="muted empty-hint">This expression nests ${depth} levels deep. Past ${MAX_DIAGRAM_DEPTH}, ` +
-      `the nested rectangles get too small to label and the picture stops being useful — ` +
+      `the tiles get too small to caption and the picture stops being useful — ` +
       `the filter and description above are still exact.</p>`;
     return;
   }
 
-  const { w, h, node: positioned } = layoutTree(root);
-  if (!(w > 0) || !(h > 0)) {
+  const names = nameBranches(root);
+  const measured = measureTree(root, names);
+  if (!(measured.w > 0) || !(measured.h > 0)) {
     container.innerHTML = '<p class="muted empty-hint">—</p>';
     return;
   }
 
+  const out = { frames: [], leaves: [], glyphs: [] };
+  placeTree(measured, 0, 0, measured.w, measured.h, false, out);
+
   diagramGen++;
-  const clipId = `vzclip_${diagramGen}`;
-  const pad = 18;
+  const hatchId = `vzhatch_${diagramGen}`;
 
-  const occurrences = [];
-  collectLeafOccurrences(positioned, occurrences);
-  const frames = [];
-  collectFrames(positioned, frames);
-
-  // bracketing frames: the containing rectangle for each nested sub-expression
-  const frameSvg = frames.map(f =>
-    roundedRectSvg(f.frame, FRAME_R,
-      `fill="none" stroke="var(--border)" stroke-width="1.5"`) +
-    `<text class="frame-label" x="${f.frame.x + 12}" y="${f.frame.y + 13}">${opLabel(f.op)}</text>`
-  ).join("");
-
-  // faint outline of every source rectangle, for context
-  const backgrounds = occurrences.map(node => {
-    const color = leafColor(leafKey(node));
-    return roundedRectSvg(node.rect, CORNER_R,
-      `fill="${color}" fill-opacity="0.08" stroke="${color}" stroke-width="1.5" stroke-dasharray="4 3"`);
+  // Branch rectangles, outermost first so nested ones draw over their parent.
+  const frameSvg = out.frames.map(f => {
+    const color = OP_COLOR_VAR[f.op] || "var(--border)";
+    const dash = f.excluded ? ` stroke-dasharray="5 4"` : "";
+    const cap = fitCaption(f.caption, f.rect.w - FRAME_LABEL_PAD_X * 2, FRAME_LABEL_FS, 0.6);
+    return roundedRectSvg(f.rect, FRAME_R,
+        `fill="none" stroke="${color}" stroke-opacity="${f.excluded ? 0.4 : 0.55}" stroke-width="1.5"${dash}`) +
+      `<text class="frame-label" x="${(f.rect.x + FRAME_LABEL_PAD_X).toFixed(1)}" ` +
+      `y="${(f.rect.y + cap.fs + 6).toFixed(1)}" font-size="${cap.fs.toFixed(1)}" ` +
+      `fill="${color}" fill-opacity="${f.excluded ? 0.6 : 1}">${escapeHtml(cap.text)}</text>`;
   }).join("");
 
-  // clip to the union of the rounded source rectangles, so outer edges stay
-  // rounded while the internal cuts from a subtraction stay sharp
-  const clipShapes = occurrences.map(node => roundedRectSvg(node.rect, CORNER_R)).join("");
+  // Leaf tiles. A tile being subtracted is hatched and dimmed rather than
+  // filled, since a tiling has no way to show it being cut out.
+  const leafSvg = out.leaves.map(l => {
+    const color = leafColor(leafKey(l.node));
+    const body = l.excluded
+      ? roundedRectSvg(l.rect, CORNER_R, `fill="${color}" fill-opacity="0.10" stroke="${color}" stroke-opacity="0.5" stroke-width="1.5" stroke-dasharray="5 4"`) +
+        roundedRectSvg(l.rect, CORNER_R, `fill="url(#${hatchId})" stroke="none"`)
+      : roundedRectSvg(l.rect, CORNER_R, `fill="${color}" fill-opacity="0.5" stroke="${color}" stroke-width="1.5"`);
 
-  const fragments = computeRegions(positioned);
-  const fragmentSvg = fragments.map(f =>
-    sharpRectSvg(f.rect, `fill="${blendColor(f.sources)}" fill-opacity="1"`)
-  ).join("");
-
-  // Labels sit at each rectangle's top-left rather than its centre, and
-  // alternate top/bottom between siblings: heavily overlapping rects would
-  // otherwise stack their labels on top of one another.
-  const labels = occurrences.map((node, i) => {
-    const label = node.type === "group" ? node.name : node.filter;
-    const fs = Math.max(9, Math.min(12.5, node.rect.h * 0.24));
-    const x = node.rect.x + 11;
-    const y = i % 2 === 0 ? node.rect.y + fs + 7 : node.rect.y + node.rect.h - 8;
-    return `<text class="lozenge-label" x="${x.toFixed(1)}" y="${y.toFixed(1)}" font-size="${fs.toFixed(1)}" ` +
-      `text-anchor="start">${escapeHtml(fitLabel(label, node.rect.w - 18, fs))}</text>`;
+    const cap = fitCaption(l.text, l.rect.w - LEAF_PAD_X * 2, LEAF_FS, 0.55);
+    const label = `<text class="lozenge-label" x="${(l.rect.x + LEAF_PAD_X).toFixed(1)}" ` +
+      `y="${(l.rect.y + cap.fs + 9).toFixed(1)}" font-size="${cap.fs.toFixed(1)}" ` +
+      `fill-opacity="${l.excluded ? 0.55 : 1}">${escapeHtml(cap.text)}</text>`;
+    return body + label;
   }).join("");
 
-  const vw = w + pad * 2, vh = h + pad * 2;
+  // Operator glyphs, one per gutter between adjacent operands.
+  const glyphSvg = out.glyphs.map(g =>
+    `<text class="op-glyph" x="${g.x.toFixed(1)}" y="${g.y.toFixed(1)}" ` +
+    `font-size="${OP_GLYPH_FS}" fill="${OP_COLOR_VAR[g.op] || "var(--muted)"}">${OP_SYMBOL[g.op] || "?"}</text>`
+  ).join("");
+
+  const pad = 14;
+  const vw = measured.w + pad * 2, vh = measured.h + pad * 2;
   const svg = `
-    <svg viewBox="${-pad} ${-pad} ${vw} ${vh}" width="${vw}" height="${vh}">
-      <defs><clipPath id="${clipId}">${clipShapes}</clipPath></defs>
+    <svg viewBox="${-pad} ${-pad} ${vw.toFixed(1)} ${vh.toFixed(1)}" width="${vw.toFixed(1)}" height="${vh.toFixed(1)}">
+      <defs>
+        <pattern id="${hatchId}" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <line x1="0" y1="0" x2="0" y2="7" stroke="var(--muted)" stroke-width="1.3" stroke-opacity="0.5"/>
+        </pattern>
+      </defs>
       <g>${frameSvg}</g>
-      <g>${backgrounds}</g>
-      <g clip-path="url(#${clipId})" style="opacity:0.62">${fragmentSvg}</g>
-      <g>${labels}</g>
+      <g>${leafSvg}</g>
+      <g>${glyphSvg}</g>
     </svg>`;
 
   container.innerHTML = svg;
