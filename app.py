@@ -1,3 +1,5 @@
+import os
+
 from flask import Flask, jsonify, request, render_template
 
 import ldap_client
@@ -54,4 +56,6 @@ def api_preview():
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5050)
+    # PORT lets a launcher hand us a free port; 5050 stays the default for a
+    # plain `python app.py`.
+    app.run(debug=True, port=int(os.environ.get("PORT", 5050)))

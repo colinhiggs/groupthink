@@ -84,7 +84,14 @@
     </div>
 
     <div class="set-diagram-wrap">
-      <h2 class="text-rep-heading">Diagram</h2>
+      <div class="diagram-head">
+        <h2 class="text-rep-heading">Diagram</h2>
+        <div class="depth-control">
+          <label for="depth-limit">Max depth</label>
+          <input id="depth-limit" type="range" min="1" max="10" step="1" value="5">
+          <output id="depth-limit-value" for="depth-limit">5</output>
+        </div>
+      </div>
       <div id="set-diagram" class="set-diagram">
         <p class="muted empty-hint">—</p>
       </div>

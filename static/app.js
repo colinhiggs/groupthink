@@ -35,7 +35,24 @@ document.addEventListener("DOMContentLoaded", () => {
       updateTextRepresentation();
     });
   });
+  initDepthControl();
 });
+
+// The depth limit only affects the picture, so changing it redraws the diagram
+// rather than re-rendering the canvas or re-running the preview query.
+function initDepthControl() {
+  const slider = document.getElementById("depth-limit");
+  const readout = document.getElementById("depth-limit-value");
+  slider.min = DEPTH_LIMIT_MIN;
+  slider.max = DEPTH_LIMIT_MAX;
+  slider.value = maxDiagramDepth;
+  readout.textContent = maxDiagramDepth;
+  slider.addEventListener("input", () => {
+    maxDiagramDepth = Number(slider.value);
+    readout.textContent = maxDiagramDepth;
+    updateVisualDiagram();
+  });
+}
 
 // --- loading groups --------------------------------------------------------
 
@@ -248,7 +265,11 @@ function updateTextRepresentation() {
 // literally the answer. Here the operands of a subtraction are instead hatched
 // and dimmed to mark them as removed, and everything else reads as contributing.
 
-const MAX_DIAGRAM_DEPTH = 5; // op-nesting levels; beyond this the tiles get too small to caption
+// Op-nesting levels to draw. Past its limit the tiles get too small to caption,
+// but where that point falls depends on the expression and the screen, so it is
+// a control on the page rather than a fixed constant.
+const DEPTH_LIMIT_MIN = 1, DEPTH_LIMIT_MAX = 10, DEPTH_LIMIT_DEFAULT = 5;
+let maxDiagramDepth = DEPTH_LIMIT_DEFAULT;
 
 const LEAF_H = 48;            // natural height of a leaf tile
 const LEAF_MIN_W = 104;
@@ -442,11 +463,11 @@ function updateVisualDiagram() {
 
   const root = canvasNodes[0];
   const depth = opDepth(root);
-  if (depth > MAX_DIAGRAM_DEPTH) {
+  if (depth > maxDiagramDepth) {
     container.innerHTML =
-      `<p class="muted empty-hint">This expression nests ${depth} levels deep. Past ${MAX_DIAGRAM_DEPTH}, ` +
-      `the tiles get too small to caption and the picture stops being useful — ` +
-      `the filter and description above are still exact.</p>`;
+      `<p class="muted empty-hint">This expression nests ${depth} levels deep, past the ` +
+      `current limit of ${maxDiagramDepth}. Raise <em>max depth</em> above to draw it — ` +
+      `the filter and description are exact either way.</p>`;
     return;
   }
 

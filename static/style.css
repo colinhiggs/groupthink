@@ -215,6 +215,37 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
   border-top: 1px solid var(--border);
   padding-top: 16px;
 }
+.diagram-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.depth-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.depth-control label {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.depth-control input[type=range] {
+  width: 108px;
+  accent-color: var(--union);
+  cursor: pointer;
+}
+.depth-control output {
+  font-family: var(--mono);
+  font-size: 11px;
+  min-width: 1.4em;
+  text-align: right;
+  color: var(--text);
+}
+
 .set-diagram {
   background: var(--panel-bg-raised);
   border: 1px solid var(--border);
