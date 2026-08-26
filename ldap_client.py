@@ -16,6 +16,8 @@ Both modes expose the same three functions the rest of the app relies on:
 
 import os
 
+import config
+
 USE_MOCK = os.environ.get("LDAP_MOCK", "1") != "0"
 
 
@@ -375,6 +377,71 @@ def list_children(base_dn, server=None):
     }
 
 
+def search_all_groups(query, limit=DEFAULT_SEARCH_LIMIT, server=None):
+    """
+    Groups anywhere in the directory, for choosing who to grant access to.
+
+    Deliberately *not* scoped to the source branches a user may read: a grantee
+    can be any group in the directory, including ones that are never used as
+    expression inputs. That makes this a broader lookup than search_groups, so
+    the API gates it on being able to grant in the first place.
+    """
+    limit = max(1, min(int(limit), MAX_SEARCH_LIMIT))
+    if USE_MOCK:
+        q = (query or "").strip().lower()
+        out = [{"dn": dn, "name": g["name"], "member_count": len(g["members"])}
+               for dn, g in sorted(_MOCK_GROUPS.items(), key=lambda kv: kv[1]["name"])
+               if not q or q in g["name"].lower() or q in dn.lower()]
+        return out[:limit]
+
+    from ldap3 import SUBTREE
+    from ldap3.utils.conv import escape_filter_chars
+
+    conn = _connection_for(server)
+    base_dn = os.environ["LDAP_BASE_DN"]
+    base_filter = os.environ.get("LDAP_GROUP_FILTER", "(objectClass=groupOfNames)")
+    if query and query.strip():
+        safe = escape_filter_chars(query.strip())
+        search_filter = f"(&{base_filter}(cn=*{safe}*))"
+    else:
+        search_filter = base_filter
+    conn.search(search_base=base_dn, search_filter=search_filter, search_scope=SUBTREE,
+                attributes=["cn"], size_limit=limit)
+    groups = [{"dn": e.entry_dn, "name": str(e.cn) if "cn" in e else e.entry_dn}
+              for e in conn.entries]
+    conn.unbind()
+    return sorted(groups, key=lambda g: g["name"].lower())[:limit]
+
+
+def group_exists(dn):
+    """
+    Whether a DN names a real group — checked before a grant is stored.
+
+    A grant to a group that does not exist matches nobody and fails silently,
+    which is the worst way for a permission to be wrong.
+    """
+    if not dn:
+        return False
+    if USE_MOCK:
+        # Compared the same way the permission layer compares DNs. Plain
+        # lowercasing would reject 'cn=x, ou=y' — a valid spelling of a DN that
+        # exists — as missing, which would block a legitimate grant.
+        wanted = config.normalize_identifier(dn)
+        return any(config.normalize_identifier(g) == wanted for g in _MOCK_GROUPS)
+
+    from ldap3 import BASE
+
+    try:
+        conn = _connection_for(None)
+        conn.search(search_base=dn, search_filter="(objectClass=*)", search_scope=BASE,
+                    attributes=["cn"])
+        found = bool(conn.entries)
+        conn.unbind()
+        return found
+    except Exception:
+        return False
+
+
 def group_display(dn, server=None):
     """Name and member count for one group DN, or None if it is gone."""
     if USE_MOCK:
@@ -468,7 +535,8 @@ def find_user_by_email(email):
 def user_exists(dn):
     """Whether a DN names a real directory entry — checked before impersonating."""
     if USE_MOCK:
-        return dn in _MOCK_USERS
+        wanted = config.normalize_identifier(dn)
+        return any(config.normalize_identifier(u) == wanted for u in _MOCK_USERS)
 
     from ldap3 import BASE
 

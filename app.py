@@ -552,6 +552,9 @@ def api_browse():
                 "type": "folder" if row["kind"] == store.FOLDER else "expression",
                 "node_id": node_id, "source": branch["label"],
                 "expandable": row["kind"] == store.FOLDER,
+                # Lets the browser show the permissions control only where the
+                # server would actually allow a change.
+                "access": entry["access"],
             })
         children.sort(key=lambda c: (c["type"] != "folder", c["name"].lower()))
         return jsonify({"children": children})
@@ -891,6 +894,123 @@ def api_list_permissions():
     return jsonify({"permissions": [_permission_json(r) for r in rows]})
 
 
+def _require_real_group(group_dn):
+    """
+    Refuse a grant to a group the directory does not have.
+
+    Validated here rather than in store.py so the permission layer keeps no
+    dependency on LDAP: the store enforces who may change what, and this
+    enforces that the thing being named actually exists.
+    """
+    if not ldap_client.group_exists(group_dn):
+        raise store.Conflict(
+            f"No group named {group_dn} in the directory. A grant to a group that "
+            "does not exist would match nobody and fail silently."
+        )
+
+
+@app.get("/api/nodes/<int:node_id>/access")
+def api_node_access(node_id):
+    """
+    Who has access to a node and where each grant comes from.
+
+    Readable by anyone who can read the node — seeing who else has access is
+    part of understanding a shared area — while every *change* below needs
+    write.
+    """
+    conn, principal = get_conn(), current_principal()
+    store.require_expression_access(conn, principal, node_id, store.READ)
+
+    prov = store.access_provenance(conn, node_id)
+    node = prov["node"]
+    your_access = store.expression_access(conn, principal, node_id)
+    branches = {b["id"]: b["label"] for b in store.list_branches(conn, store.OUTPUT)}
+
+    def named(dn):
+        return {"dn": dn, "name": rdn_value(dn)}
+
+    return jsonify({
+        "node": {
+            "id": node["id"], "name": node["name"], "kind": node["kind"],
+            "branch": branches.get(node["branch_id"], ""),
+            "path": store.node_path_names(conn, node),
+        },
+        "owner": named(prov["owner_dn"]),
+        "your_access": your_access,
+        # Only write lets you change anything here; the panel greys itself out
+        # rather than offering controls the server would refuse.
+        "can_manage": your_access == store.WRITE,
+        "is_admin": principal.is_admin,
+        "granted_here": [{**g, **named(g["group_dn"])} for g in prov["granted_here"]],
+        "inherited": [{**g, **named(g["group_dn"])} for g in prov["inherited"]],
+        "ancestor_owners": [{**a, **named(a["owner_dn"])} for a in prov["ancestor_owners"]],
+    })
+
+
+@app.get("/api/directory/groups")
+def api_directory_groups():
+    """
+    Groups to grant access to, searched across the whole directory.
+
+    Broader than the leaf picker's search, which is limited to source branches
+    the user may read — a grantee can be any group. Gated on being able to
+    grant somewhere: write on `for_node`, or the administrative group when no
+    node is named (which is the source-branch case).
+    """
+    conn, principal = get_conn(), current_principal()
+    for_node = request.args.get("for_node", type=int)
+    if for_node is not None:
+        store.require_expression_access(conn, principal, for_node, store.WRITE)
+    elif not principal.is_admin:
+        raise store.PermissionDenied("Only administrators may browse directory groups")
+
+    query = (request.args.get("q") or "").strip()
+    limit = max(1, min(request.args.get("limit", default=25, type=int),
+                       ldap_client.MAX_SEARCH_LIMIT))
+    try:
+        groups = ldap_client.search_all_groups(query, limit=limit)
+    except Exception as e:
+        app.logger.warning("directory group search failed: %s", e)
+        return jsonify({"error": "Could not search the directory"}), 502
+    return jsonify({"groups": groups})
+
+
+@app.put("/api/permissions")
+def api_set_permission():
+    """
+    Body: {group_dn, expression_node_id, access}
+
+    Sets a group's access on one node, replacing whatever it had there. Needs
+    write on the node, and the group must exist.
+    """
+    conn, principal = get_conn(), current_principal()
+    body = request.get_json(force=True, silent=True) or {}
+    group_dn = (body.get("group_dn") or "").strip()
+    node_id = body.get("expression_node_id")
+    if not group_dn or node_id is None:
+        return jsonify({"error": "group_dn and expression_node_id are required"}), 400
+
+    _require_real_group(group_dn)
+    pid = store.set_expression_access(conn, principal, group_dn, node_id,
+                                      body.get("access", store.READ))
+    conn.commit()
+    return jsonify({"id": pid})
+
+
+@app.delete("/api/permissions")
+def api_revoke_by_group():
+    """Body: {group_dn, expression_node_id} — remove a grant made on this node."""
+    conn, principal = get_conn(), current_principal()
+    body = request.get_json(force=True, silent=True) or {}
+    group_dn = (body.get("group_dn") or "").strip()
+    node_id = body.get("expression_node_id")
+    if not group_dn or node_id is None:
+        return jsonify({"error": "group_dn and expression_node_id are required"}), 400
+    store.revoke_expression_access(conn, principal, group_dn, node_id)
+    conn.commit()
+    return jsonify({"ok": True})
+
+
 @app.post("/api/permissions")
 def api_grant_permission():
     """Body: {group_dn, access, expression_node_id} or
@@ -902,10 +1022,12 @@ def api_grant_permission():
         return jsonify({"error": "group_dn is required"}), 400
 
     if body.get("expression_node_id") is not None:
+        _require_real_group(group_dn)
         pid = store.grant_expression_access(conn, principal, group_dn,
                                             body["expression_node_id"],
                                             body.get("access", store.READ))
     elif body.get("source_branch_id") is not None:
+        _require_real_group(group_dn)
         pid = store.grant_source_read(conn, principal, group_dn,
                                       body["source_branch_id"],
                                       body.get("source_scope_dn"))

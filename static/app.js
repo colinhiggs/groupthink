@@ -61,6 +61,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initDepthControl();
   initImpersonation();
   initPopoverTaps();
+  initPermissions();
 });
 
 // --- popovers on a touch screen ---------------------------------------------
@@ -470,6 +471,10 @@ function buildResultRow(item, depth = 0) {
   row.title = item.kind === "group" ? item.dn : (item.description || `Saved expression #${item.node_id}`);
 
   if (item.kind === "expression") {
+    // Only where the server would allow a change — access comes back on both
+    // search results and browse rows.
+    if (item.access === "write") row.appendChild(permsButton(item.node_id, item.name));
+
     const edit = document.createElement("button");
     edit.className = "edit-btn";
     edit.textContent = "edit";
@@ -491,13 +496,25 @@ function buildResultRow(item, depth = 0) {
   return row;
 }
 
+function permsButton(nodeId, name) {
+  const btn = document.createElement("button");
+  btn.className = "perms-btn";
+  btn.textContent = "access";
+  btn.title = `Manage who can see and change “${name}”`;
+  btn.addEventListener("click", e => {
+    e.stopPropagation();
+    openPermissions(nodeId);
+  });
+  return btn;
+}
+
 function buildTreeNode(node, depth) {
   if (!node.expandable) {
     const item = node.type === "group"
       ? { kind: "group", dn: node.dn, name: node.name, path: "",
           source: node.source, member_count: node.member_count }
       : { kind: "expression", node_id: node.node_id, name: node.name, path: "",
-          source: node.source };
+          source: node.source, access: node.access };
     return buildResultRow(item, depth);
   }
 
@@ -513,6 +530,12 @@ function buildTreeNode(node, depth) {
   head.innerHTML =
     `<span class="tree-twisty">${open ? "▾" : "▸"}</span>` +
     `<span class="tree-name">${escapeHtml(node.name)}</span>`;
+  // Folders in the saved-expression tree carry permissions too, and a grant on
+  // a folder is the one that covers a whole area — so this is where it matters
+  // most.
+  if (node.node_id !== undefined && node.access === "write") {
+    head.appendChild(permsButton(node.node_id, node.name));
+  }
   wrap.appendChild(head);
 
   const kids = document.createElement("div");
@@ -792,6 +815,247 @@ function reviveNode(node) {
   const revived = { ...node, id: nextId() };
   if (node.type === "op") revived.children = node.children.map(reviveNode);
   return revived;
+}
+
+// --- permissions panel ------------------------------------------------------
+//
+// Access is inherited down the tree and there are no deny rules, so a grant made
+// on an ancestor cannot be narrowed here. The panel therefore keeps two lists
+// apart: grants made on *this* node, which can be changed, and grants inherited
+// from above, which are shown with a link to where they came from and no
+// controls at all. Offering a remove button that silently did nothing would be
+// worse than offering none.
+
+let permsNodeId = null;
+let permsGroupSeq = 0;
+
+function openPermissions(nodeId) {
+  permsNodeId = nodeId;
+  document.getElementById("perms-overlay").hidden = false;
+  document.getElementById("perms-body").innerHTML = '<p class="muted">Loading…</p>';
+  showPermsStatus("", null);
+  loadPermissions();
+}
+
+function closePermissions() {
+  document.getElementById("perms-overlay").hidden = true;
+  permsNodeId = null;
+}
+
+function showPermsStatus(message, kind) {
+  const el = document.getElementById("perms-status");
+  el.hidden = !message;
+  el.textContent = message || "";
+  el.className = `perms-status perms-status-${kind || "info"}`;
+}
+
+async function loadPermissions() {
+  const body = document.getElementById("perms-body");
+  try {
+    const res = await fetch(`/api/nodes/${permsNodeId}/access`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
+
+    document.getElementById("perms-subtitle").textContent =
+      [data.node.branch, ...data.node.path].join(" / ");
+    body.innerHTML = "";
+    body.appendChild(renderOwnerSection(data));
+    body.appendChild(renderGrantedHere(data));
+    body.appendChild(renderInherited(data));
+    if (data.can_manage) body.appendChild(renderAddGrant(data));
+    else {
+      const note = document.createElement("p");
+      note.className = "perms-note";
+      note.textContent = "You can see who has access here, but changing it needs write access.";
+      body.appendChild(note);
+    }
+  } catch (err) {
+    body.innerHTML = `<p class="muted">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function permsSection(title) {
+  const el = document.createElement("div");
+  el.className = "perms-section";
+  el.innerHTML = `<p class="perms-section-title">${escapeHtml(title)}</p>`;
+  return el;
+}
+
+function renderOwnerSection(data) {
+  const sec = permsSection("Owner");
+  const row = document.createElement("div");
+  row.className = "perms-row";
+  row.innerHTML =
+    `<span class="perms-who" title="${escapeHtml(data.owner.dn)}">${escapeHtml(data.owner.name)}</span>` +
+    `<span class="perms-access">full control</span>`;
+  sec.appendChild(row);
+  // Whoever owns a folder above has full control here too.
+  data.ancestor_owners.forEach(a => {
+    const r = document.createElement("div");
+    r.className = "perms-row perms-row-inherited";
+    r.innerHTML =
+      `<span class="perms-who" title="${escapeHtml(a.dn)}">${escapeHtml(a.name)}</span>` +
+      `<span class="perms-from">owns “${escapeHtml(a.node_name)}” above</span>`;
+    sec.appendChild(r);
+  });
+  return sec;
+}
+
+function renderGrantedHere(data) {
+  const sec = permsSection("Granted here");
+  if (!data.granted_here.length) {
+    sec.insertAdjacentHTML("beforeend", '<p class="perms-empty">No groups have been granted access on this node.</p>');
+    return sec;
+  }
+  data.granted_here.forEach(g => {
+    const row = document.createElement("div");
+    row.className = "perms-row";
+    row.innerHTML = `<span class="perms-who" title="${escapeHtml(g.dn)}">${escapeHtml(g.name)}</span>`;
+
+    if (data.can_manage) {
+      const select = document.createElement("select");
+      select.className = "perms-access-select";
+      ["read", "write"].forEach(a => {
+        const opt = document.createElement("option");
+        opt.value = a; opt.textContent = a;
+        opt.selected = g.access === a;
+        select.appendChild(opt);
+      });
+      select.addEventListener("change", () => setGrant(g.dn, select.value));
+      row.appendChild(select);
+
+      const remove = document.createElement("button");
+      remove.className = "perms-remove";
+      remove.textContent = "✕";
+      remove.title = `Remove ${g.name}`;
+      remove.addEventListener("click", () => removeGrant(g.dn));
+      row.appendChild(remove);
+    } else {
+      row.insertAdjacentHTML("beforeend", `<span class="perms-access">${escapeHtml(g.access)}</span>`);
+    }
+    sec.appendChild(row);
+  });
+  return sec;
+}
+
+function renderInherited(data) {
+  const sec = permsSection("Inherited");
+  if (!data.inherited.length) {
+    sec.insertAdjacentHTML("beforeend", '<p class="perms-empty">Nothing is inherited from above.</p>');
+    return sec;
+  }
+  data.inherited.forEach(g => {
+    const row = document.createElement("div");
+    row.className = "perms-row perms-row-inherited";
+    row.innerHTML =
+      `<span class="perms-who" title="${escapeHtml(g.dn)}">${escapeHtml(g.name)}</span>` +
+      `<span class="perms-access">${escapeHtml(g.access)}</span>`;
+    const link = document.createElement("button");
+    link.className = "perms-from-link";
+    link.textContent = `from “${g.from_name}” ↗`;
+    link.title = "Open the node this was granted on";
+    link.addEventListener("click", () => openPermissions(g.from_node_id));
+    row.appendChild(link);
+    sec.appendChild(row);
+  });
+  sec.insertAdjacentHTML("beforeend",
+    '<p class="perms-note">Inherited access cannot be removed here — open the node it ' +
+    'was granted on. There are no deny rules, so access only ever widens going down.</p>');
+  return sec;
+}
+
+function renderAddGrant(data) {
+  const sec = permsSection("Grant to a group");
+  const wrap = document.createElement("div");
+  wrap.className = "perms-add";
+  wrap.innerHTML =
+    '<input id="perms-group-search" type="text" autocomplete="off" placeholder="Search directory groups…">' +
+    '<select id="perms-new-access"><option value="read">read</option><option value="write">write</option></select>';
+  sec.appendChild(wrap);
+
+  const results = document.createElement("div");
+  results.className = "perms-group-results";
+  sec.appendChild(results);
+
+  const input = wrap.querySelector("#perms-group-search");
+  let timer = null;
+  const search = async () => {
+    const seq = ++permsGroupSeq;
+    const params = new URLSearchParams({ q: input.value.trim(), for_node: permsNodeId });
+    try {
+      const res = await fetch(`/api/directory/groups?${params}`);
+      const body = await res.json();
+      if (seq !== permsGroupSeq) return;
+      if (!res.ok) throw new Error(body.error || `Failed (${res.status})`);
+      results.innerHTML = "";
+      if (!body.groups.length) {
+        results.innerHTML = '<p class="perms-empty">No matching groups.</p>';
+        return;
+      }
+      body.groups.forEach(g => {
+        const row = document.createElement("div");
+        row.className = "perms-group-option";
+        row.innerHTML = `<span>${escapeHtml(g.name)}</span><span class="perms-group-dn">${escapeHtml(g.dn)}</span>`;
+        row.addEventListener("click", () =>
+          setGrant(g.dn, document.getElementById("perms-new-access").value));
+        results.appendChild(row);
+      });
+    } catch (err) {
+      if (seq === permsGroupSeq) results.innerHTML = `<p class="perms-empty">${escapeHtml(err.message)}</p>`;
+    }
+  };
+  input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(search, SEARCH_DEBOUNCE_MS); });
+  input.addEventListener("focus", search);
+  search();
+  return sec;
+}
+
+async function setGrant(groupDn, access) {
+  try {
+    const res = await fetch("/api/permissions", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ group_dn: groupDn, expression_node_id: permsNodeId, access }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
+    showPermsStatus(`${rdnOf(groupDn)} now has ${access} access here.`, "ok");
+    loadPermissions();
+  } catch (err) {
+    showPermsStatus(err.message, "error");
+  }
+}
+
+async function removeGrant(groupDn) {
+  try {
+    const res = await fetch("/api/permissions", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ group_dn: groupDn, expression_node_id: permsNodeId }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
+    showPermsStatus(`Removed ${rdnOf(groupDn)}'s grant on this node.`, "ok");
+    loadPermissions();
+  } catch (err) {
+    showPermsStatus(err.message, "error");
+  }
+}
+
+function rdnOf(dn) {
+  const head = String(dn).split(",")[0];
+  const eq = head.indexOf("=");
+  return eq === -1 ? head : head.slice(eq + 1);
+}
+
+function initPermissions() {
+  document.getElementById("perms-close").addEventListener("click", closePermissions);
+  document.getElementById("perms-overlay").addEventListener("click", e => {
+    if (e.target.id === "perms-overlay") closePermissions();
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && !document.getElementById("perms-overlay").hidden) closePermissions();
+  });
 }
 
 // --- leaving an edit --------------------------------------------------------

@@ -962,6 +962,94 @@ def grant_expression_access(conn, principal, group_dn, node_id, access, granted_
     return cur.lastrowid
 
 
+def set_expression_access(conn, principal, group_dn, node_id, access):
+    """
+    Give a group exactly this access on a node, replacing whatever it had here.
+
+    Granting read and then write leaves two rows, since they differ in the
+    unique index; the effective access is the stronger of them, but a UI that
+    shows one row per group would then have no honest way to display it. This
+    replaces instead, so "what this group has here" is always a single fact.
+
+    Requires write on the node, like every other change to its permissions.
+    """
+    if access not in (READ, WRITE):
+        raise Conflict(f"access must be '{READ}' or '{WRITE}', not {access!r}")
+    db.begin_immediate(conn)
+    get_node(conn, node_id)
+    require_expression_access(conn, principal, node_id, WRITE)
+
+    conn.execute(
+        "DELETE FROM permission WHERE expression_node_id = ? AND group_key = ?",
+        (node_id, _norm(group_dn)),
+    )
+    cur = _guard_integrity(lambda: conn.execute(
+        """INSERT INTO permission (group_dn, group_key, access, expression_node_id, granted_by)
+           VALUES (?, ?, ?, ?, ?)""",
+        (group_dn, _norm(group_dn), access, node_id, principal.dn),
+    ))
+    return cur.lastrowid
+
+
+def revoke_expression_access(conn, principal, group_dn, node_id):
+    """Remove a group's grant *on this node*. Requires write on the node.
+
+    Says nothing about access the group inherits from an ancestor — that can
+    only be removed where it was granted, which is why the panel shows the two
+    apart."""
+    db.begin_immediate(conn)
+    get_node(conn, node_id)
+    require_expression_access(conn, principal, node_id, WRITE)
+    conn.execute("DELETE FROM permission WHERE expression_node_id = ? AND group_key = ?",
+                 (node_id, _norm(group_dn)))
+
+
+def access_provenance(conn, node_id):
+    """
+    Where access on a node comes from: grants made here, grants inherited from
+    ancestors, and ownership above.
+
+    Deliberately has no permission check of its own — callers decide who may
+    see it. It exists because expression_access() answers *whether* someone has
+    access but not *why*, and "why can they see this?" is the question a
+    permissions screen has to answer.
+    """
+    node = get_node(conn, node_id)
+    chain = _path_ids(node["path"]) or [node_id]
+    nodes = {r["id"]: r for r in _rows(
+        conn, f"SELECT * FROM expression_node WHERE id IN ({_placeholders(chain)})", chain)}
+
+    granted_here, inherited = [], []
+    for p in _rows(conn,
+                   f"""SELECT * FROM permission
+                        WHERE expression_node_id IN ({_placeholders(chain)})
+                        ORDER BY group_dn, access""", chain):
+        item = {"id": p["id"], "group_dn": p["group_dn"], "access": p["access"],
+                "granted_by": p["granted_by"]}
+        if p["expression_node_id"] == node_id:
+            granted_here.append(item)
+        else:
+            source = nodes.get(p["expression_node_id"])
+            inherited.append({**item,
+                              "from_node_id": p["expression_node_id"],
+                              "from_name": source["name"] if source else "?"})
+
+    # 'node_name' rather than 'name': the caller decorates each entry with the
+    # owner's display name, and two different things called 'name' in one object
+    # is how you end up rendering "alice owns 'alice'".
+    ancestor_owners = [
+        {"node_id": nid, "node_name": nodes[nid]["name"], "owner_dn": nodes[nid]["owner_dn"]}
+        for nid in chain if nid != node_id and nid in nodes
+    ]
+    return {
+        "node": node,
+        "owner_dn": node["owner_dn"],
+        "granted_here": granted_here,
+        "inherited": inherited,
+        "ancestor_owners": ancestor_owners,
+    }
+
+
 def revoke_permission(conn, principal, permission_id):
     db.begin_immediate(conn)
     row = _row(conn, "SELECT * FROM permission WHERE id = ?", (permission_id,))
