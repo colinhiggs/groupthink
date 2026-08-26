@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sign in — Set Builder</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="login-body">
+
+<main class="login-card">
+  <div class="brand login-brand">
+    <svg class="brand-mark" viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">
+      <circle cx="13" cy="16" r="9" fill="none" stroke="currentColor" stroke-width="2"/>
+      <circle cx="19" cy="16" r="9" fill="none" stroke="currentColor" stroke-width="2"/>
+    </svg>
+    <span>Set Builder</span>
+  </div>
+
+  {% if error %}
+  <div class="login-error" role="alert">{{ error }}</div>
+  {% endif %}
+
+  {% if providers %}
+    <p class="login-lead">Sign in to build and publish set expressions.</p>
+
+    <div class="login-providers">
+      {% for p in providers %}
+        {% if p.name != 'mock' %}
+        <a class="btn login-btn" href="{{ url_for('auth.start', provider=p.name) }}">
+          Continue with {{ p.label }}
+        </a>
+        {% endif %}
+      {% endfor %}
+    </div>
+
+    {% if mock_enabled %}
+    <div class="login-mock">
+      <p class="login-mock-warning">
+        Development sign-in is enabled. It bypasses authentication entirely —
+        anyone reaching this page can act as any user below.
+      </p>
+      <form method="post" action="{{ url_for('auth.mock_login') }}">
+        <label class="login-mock-label" for="mock-user">Sign in as</label>
+        <select id="mock-user" name="user_dn">
+          {% for u in mock_users %}
+          <option value="{{ u.dn }}">{{ u.name }}{% if u.email %} — {{ u.email }}{% endif %}</option>
+          {% endfor %}
+        </select>
+        <button class="btn login-btn" type="submit">Continue</button>
+      </form>
+    </div>
+    {% endif %}
+  {% else %}
+    <p class="login-lead">No sign-in method is configured.</p>
+    <p class="login-help">
+      Set <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code>, or
+      <code>MICROSOFT_CLIENT_ID</code> and <code>MICROSOFT_CLIENT_SECRET</code>, to
+      enable an OAuth provider. For local development set
+      <code>SETBUILDER_MOCK_LOGIN=1</code>.
+    </p>
+  {% endif %}
+</main>
+
+</body>
+</html>

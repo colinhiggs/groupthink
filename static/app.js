@@ -6,7 +6,25 @@ let idCounter = 0;
 const nextId = () => `n${++idCounter}`;
 let textMode = "settheory"; // "settheory" | "filter"
 
-// stable colors per leaf, keyed by group DN (or the raw filter text)
+// The saved expression currently being edited, or null when building a new one.
+// It matters beyond the Save button: the server filters the referenceable list
+// against it, which is what stops a circular reference being built at all.
+let editingNodeId = null;
+
+// Where a new expression will be saved: {branch_id, segments, label}. The
+// segments are folder names from the branch root; any that do not exist are
+// created by the server when the save happens.
+let saveLocation = null;
+
+// The name of the expression being edited, and a snapshot of it as last saved
+// or loaded — the snapshot is what tells us whether abandoning would lose work.
+let editingName = null;
+let editingBaseline = null;
+
+// Set by initImpersonation so the tap handler can fill the user list too.
+let loadImpersonationUsers = null;
+
+// stable colors per leaf, keyed by group DN (or referenced expression id)
 const leafColorMap = {};
 const PALETTE = [
   "#5ec9a6", "#e8b34d", "#e8635c", "#6fa8dc", "#c088e0",
@@ -18,10 +36,15 @@ let diagramGen = 0; // bumped each render so the clipPath id is unique
 // --- boot ----------------------------------------------------------------
 
 document.addEventListener("DOMContentLoaded", () => {
-  loadGroups();
+  initPicker();
+  initSaveLocation();
   document.getElementById("clear-btn").addEventListener("click", clearCanvas);
-  document.getElementById("add-raw-btn").addEventListener("click", addRawLeaf);
   document.getElementById("copy-btn").addEventListener("click", copyFilter);
+  document.getElementById("save-btn").addEventListener("click", saveExpression);
+  document.getElementById("editing-badge").addEventListener("click", requestStopEditing);
+  document.getElementById("discard-yes").addEventListener("click", startNewExpression);
+  document.getElementById("discard-no").addEventListener("click", hideDiscardConfirm);
+  document.getElementById("save-name").addEventListener("input", updateSaveButton);
   document.querySelectorAll(".op-btn").forEach(btn => {
     btn.addEventListener("click", () => combine(btn.dataset.op));
   });
@@ -36,7 +59,161 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
   initDepthControl();
+  initImpersonation();
+  initPopoverTaps();
 });
+
+// --- popovers on a touch screen ---------------------------------------------
+//
+// Revealing these is CSS's job — :hover for a mouse, :focus-within for a
+// keyboard. A touch screen has neither, so without this there is no way to open
+// them at all. Tapping the trigger toggles an .is-open class that the same CSS
+// rules honour; tapping outside, or Escape, closes it again.
+//
+// This is additive on a device that does have a pointer: hover still opens the
+// panel on its own, and a click simply pins it open until dismissed.
+
+function initTapPopover({ control, trigger, panel, onOpen }) {
+  if (!control || !trigger || !panel) return;
+
+  const isOpen = () => control.classList.contains("is-open");
+  const setOpen = open => {
+    control.classList.toggle("is-open", open);
+    // Only meaningful where the trigger is a real button; the user chip is a
+    // focusable container whose panel is a descendant, and claiming a state it
+    // has no role for would be worse than saying nothing.
+    if (trigger.tagName === "BUTTON") {
+      trigger.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+    if (open && onOpen) onOpen();
+  };
+
+  trigger.addEventListener("click", e => {
+    // When the trigger *is* the container, clicks on the panel inside it bubble
+    // up to here. Interacting with the contents must not close them.
+    if (panel.contains(e.target)) return;
+    setOpen(!isOpen());
+  });
+
+  document.addEventListener("click", e => {
+    if (isOpen() && !control.contains(e.target)) setOpen(false);
+  });
+
+  control.addEventListener("keydown", e => {
+    if (e.key === "Escape" && isOpen()) {
+      setOpen(false);
+      // Drop focus too, or :focus-within would hold the panel open anyway.
+      if (document.activeElement && control.contains(document.activeElement)) {
+        document.activeElement.blur();
+      }
+    }
+  });
+
+  setOpen(false);
+}
+
+function initPopoverTaps() {
+  const chip = document.querySelector(".user-chip:not(.user-chip-anon)");
+  if (chip) {
+    initTapPopover({
+      control: chip,
+      trigger: chip,                 // the chip is its own trigger
+      panel: chip.querySelector(".user-popover"),
+    });
+  }
+
+  const toggle = document.getElementById("impersonate-toggle");
+  if (toggle) {
+    initTapPopover({
+      control: toggle.closest(".impersonate-control"),
+      trigger: toggle,
+      panel: document.getElementById("impersonate-panel"),
+      // Touch never fires mouseenter, and focus may not land where we expect,
+      // so make sure opening by tap fills the list too.
+      onOpen: () => loadImpersonationUsers && loadImpersonationUsers(),
+    });
+  }
+}
+
+// --- impersonation ----------------------------------------------------------
+// Administrative, and decided entirely server-side from the real signed-in
+// identity — these controls only exist to drive it.
+
+function initImpersonation() {
+  const toggle = document.getElementById("impersonate-toggle");
+  const stop = document.getElementById("stop-impersonating-btn");
+
+  if (stop) {
+    stop.addEventListener("click", async () => {
+      stop.disabled = true;
+      await fetch("/api/impersonate", { method: "DELETE" });
+      // Reload rather than patching the page: permissions changed, so every
+      // list, tree and button on screen was computed for the wrong user.
+      location.reload();
+    });
+  }
+
+  if (!toggle) return;
+  const control = toggle.closest(".impersonate-control");
+  const select = document.getElementById("impersonate-user");
+  const go = document.getElementById("impersonate-go");
+  const error = document.getElementById("impersonate-error");
+  let loaded = false;
+
+  // Showing and hiding is CSS's job, so this only has to fill the list the
+  // first time the panel is reached — by hover, focus, or tap.
+  async function loadUsersOnce() {
+    if (loaded) return;
+    loaded = true;
+    try {
+      const res = await fetch("/api/users");
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+      select.innerHTML = "";
+      data.users.forEach(u => {
+        const opt = document.createElement("option");
+        opt.value = u.dn;
+        opt.textContent = u.email ? `${u.name} — ${u.email}` : u.name;
+        select.appendChild(opt);
+      });
+    } catch (err) {
+      loaded = false;
+      select.innerHTML = '<option value="">Could not load users</option>';
+      showImpersonateError(err.message);
+    }
+  }
+
+  control.addEventListener("mouseenter", loadUsersOnce);
+  control.addEventListener("focusin", loadUsersOnce);
+  // Shared with the tap handler, which opens the panel by a route that fires
+  // neither of the above.
+  loadImpersonationUsers = loadUsersOnce;
+
+  go.addEventListener("click", async () => {
+    const dn = select.value;
+    if (!dn) return;
+    go.disabled = true;
+    showImpersonateError("");
+    try {
+      const res = await fetch("/api/impersonate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_dn: dn }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
+      location.reload();
+    } catch (err) {
+      showImpersonateError(err.message);
+      go.disabled = false;
+    }
+  });
+
+  function showImpersonateError(message) {
+    error.hidden = !message;
+    error.textContent = message;
+  }
+}
 
 // The depth limit only affects the picture, so changing it redraws the diagram
 // rather than re-rendering the canvas or re-running the preview query.
@@ -54,28 +231,713 @@ function initDepthControl() {
   });
 }
 
-// --- loading groups --------------------------------------------------------
+// --- leaf picker -------------------------------------------------------------
+//
+// One control for both kinds of leaf, because from here the question is simply
+// "what am I adding?" and the answer may be a source group or a saved
+// expression.
+//
+// Searching is done by the server: it holds the permissions, and a directory
+// large enough to need this control is far too large to send to the browser.
+// Results come back as a flat ranked list rather than a filtered tree — the
+// path travels with each row as a breadcrumb, which gives the context a tree
+// would give without the scaffolding, and leaves the arrow keys free to mean
+// "next result" instead of "expand".
+//
+// With the box empty the panel shows recently used leaves and then the browse
+// tree, which is what serves the case where you do not yet know the name.
 
-async function loadGroups() {
-  const listEl = document.getElementById("group-list");
+const RECENTS_KEY = "setbuilder.recentLeaves";
+const RECENTS_MAX = 8;
+const SEARCH_DEBOUNCE_MS = 180;
+
+let pickerFacet = "all";
+let pickerQuery = "";
+let pickerRows = [];          // the selectable rows currently rendered
+let pickerActive = -1;        // keyboard cursor into pickerRows
+let searchTimer = null;
+let searchSeq = 0;            // guards against out-of-order responses
+const expandedNodes = new Set();
+
+function initPicker() {
+  const input = document.getElementById("picker-search");
+  if (!input) return;
+
+  input.addEventListener("input", () => {
+    pickerQuery = input.value.trim();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(refreshPicker, SEARCH_DEBOUNCE_MS);
+  });
+
+  input.addEventListener("keydown", e => {
+    if (e.key === "ArrowDown") { e.preventDefault(); movePickerCursor(1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); movePickerCursor(-1); }
+    else if (e.key === "Enter") {
+      e.preventDefault();
+      const row = pickerRows[pickerActive] || pickerRows[0];
+      if (row) activatePickerRow(row);
+    } else if (e.key === "Escape") {
+      input.value = "";
+      pickerQuery = "";
+      refreshPicker();
+    }
+  });
+
+  document.querySelectorAll(".facet-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      pickerFacet = btn.dataset.facet;
+      document.querySelectorAll(".facet-btn").forEach(b => {
+        b.classList.toggle("active", b === btn);
+        b.setAttribute("aria-selected", b === btn ? "true" : "false");
+      });
+      refreshPicker();
+    });
+  });
+
+  // "/" focuses the search from anywhere, unless something else is being typed in.
+  document.addEventListener("keydown", e => {
+    if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+    const t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
+    e.preventDefault();
+    input.focus();
+    input.select();
+  });
+
+  refreshPicker();
+}
+
+// --- recently used ----------------------------------------------------------
+// Kept per browser. Every entry is re-checked by the server before it is shown,
+// because a remembered leaf can be deleted, have its permission revoked, or
+// become circular with respect to whatever is being edited now.
+
+function readRecents() {
   try {
-    const res = await fetch("/api/groups");
+    const raw = JSON.parse(localStorage.getItem(RECENTS_KEY) || "[]");
+    return Array.isArray(raw) ? raw.slice(0, RECENTS_MAX) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberLeaf(item) {
+  const key = it => (it.kind === "group" ? `g:${it.dn}` : `x:${it.node_id}`);
+  const entry = item.kind === "group"
+    ? { kind: "group", dn: item.dn }
+    : { kind: "expression", node_id: item.node_id };
+  try {
+    const kept = readRecents().filter(it => key(it) !== key(entry));
+    localStorage.setItem(RECENTS_KEY, JSON.stringify([entry, ...kept].slice(0, RECENTS_MAX)));
+  } catch {
+    // Private browsing, or storage disabled — recents are a convenience only.
+  }
+}
+
+async function resolveRecents() {
+  const items = readRecents();
+  if (items.length === 0) return [];
+  try {
+    const res = await fetch("/api/leaves/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items, for_node: editingNodeId }),
+    });
+    const data = await res.json();
+    return data.items || [];
+  } catch {
+    return [];
+  }
+}
+
+// --- rendering --------------------------------------------------------------
+
+function refreshPicker() {
+  return pickerQuery ? renderSearch() : renderBrowse();
+}
+
+function setPickerNote(message) {
+  const note = document.getElementById("picker-note");
+  note.hidden = !message;
+  note.textContent = message || "";
+}
+
+async function renderSearch() {
+  const listEl = document.getElementById("picker-results");
+  const seq = ++searchSeq;
+  const params = new URLSearchParams({ q: pickerQuery, kind: pickerFacet });
+  if (editingNodeId !== null) params.set("for_node", editingNodeId);
+
+  try {
+    const res = await fetch(`/api/search?${params}`);
+    const data = await res.json();
+    if (seq !== searchSeq) return;              // a later keystroke already won
+    if (data.error) throw new Error(data.error);
+
+    listEl.innerHTML = "";
+    pickerRows = [];
+    pickerActive = -1;
+
+    if (data.results.length === 0) {
+      listEl.innerHTML = `<p class="muted">Nothing matches “${escapeHtml(pickerQuery)}”.</p>`;
+      setPickerNote("");
+      return;
+    }
+    data.results.forEach(item => listEl.appendChild(buildResultRow(item)));
+    setPickerCursor(0);
+    setPickerNote(data.truncated
+      ? "Showing the closest matches — keep typing to narrow it down."
+      : "");
+  } catch (err) {
+    if (seq !== searchSeq) return;
+    listEl.innerHTML = `<p class="muted">Search failed: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function renderBrowse() {
+  const listEl = document.getElementById("picker-results");
+  const seq = ++searchSeq;
+  setPickerNote("");
+
+  try {
+    const [recents, rootsRes] = await Promise.all([
+      resolveRecents(),
+      fetch("/api/browse").then(r => r.json()),
+    ]);
+    if (seq !== searchSeq) return;
+    if (rootsRes.error) throw new Error(rootsRes.error);
+
+    listEl.innerHTML = "";
+    pickerRows = [];
+    pickerActive = -1;
+
+    const usable = recents.filter(r => pickerFacet === "all" || r.kind === pickerFacet);
+    if (usable.length) {
+      listEl.appendChild(sectionHeading("Recent"));
+      usable.forEach(item => listEl.appendChild(buildResultRow(item)));
+    }
+
+    // The facet has to reach the tree too, not just the recents: choosing
+    // "Expressions" should hide the source branches entirely rather than
+    // leaving them there to be expanded fruitlessly.
+    const roots = rootsRes.children.filter(c =>
+      pickerFacet === "all" ||
+      (pickerFacet === "group" && c.id.startsWith("src:")) ||
+      (pickerFacet === "expression" && c.id.startsWith("exp:")));
+
+    if (roots.length) {
+      listEl.appendChild(sectionHeading("Browse"));
+      const tree = document.createElement("div");
+      tree.className = "browse-tree";
+      listEl.appendChild(tree);
+      roots.forEach(child => tree.appendChild(buildTreeNode(child, 0)));
+    } else if (!usable.length) {
+      listEl.innerHTML = '<p class="muted">Nothing here you can use as a leaf.</p>';
+    }
+
+    if (pickerRows.length) setPickerCursor(0);
+  } catch (err) {
+    if (seq !== searchSeq) return;
+    listEl.innerHTML = `<p class="muted">Could not load: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function sectionHeading(text) {
+  const h = document.createElement("p");
+  h.className = "picker-section";
+  h.textContent = text;
+  return h;
+}
+
+// A search hit, or a leaf inside the browse tree.
+function buildResultRow(item, depth = 0) {
+  const row = document.createElement("div");
+  row.className = `picker-row picker-row-${item.kind}`;
+  row.setAttribute("role", "option");
+  if (depth) row.style.paddingLeft = `${10 + depth * 14}px`;
+
+  const meta = item.kind === "group"
+    ? (item.member_count === undefined || item.member_count === null ? "" : String(item.member_count))
+    : "expression";
+
+  const crumb = [item.source, item.path].filter(Boolean).join(" / ");
+  row.innerHTML =
+    `<span class="row-main">` +
+      `<span class="row-name">${escapeHtml(item.name)}</span>` +
+      (crumb ? `<span class="row-path">${escapeHtml(crumb)}</span>` : "") +
+    `</span>` +
+    `<span class="row-meta">${escapeHtml(meta)}</span>`;
+  row.title = item.kind === "group" ? item.dn : (item.description || `Saved expression #${item.node_id}`);
+
+  if (item.kind === "expression") {
+    const edit = document.createElement("button");
+    edit.className = "edit-btn";
+    edit.textContent = "edit";
+    edit.title = "Open for editing";
+    edit.addEventListener("click", e => {
+      e.stopPropagation();
+      loadForEditing(item.node_id);
+    });
+    row.appendChild(edit);
+  }
+
+  row.addEventListener("click", e => {
+    if (e.target.classList.contains("edit-btn")) return;
+    activatePickerRow(row);
+  });
+
+  row._item = item;
+  pickerRows.push(row);
+  return row;
+}
+
+function buildTreeNode(node, depth) {
+  if (!node.expandable) {
+    const item = node.type === "group"
+      ? { kind: "group", dn: node.dn, name: node.name, path: "",
+          source: node.source, member_count: node.member_count }
+      : { kind: "expression", node_id: node.node_id, name: node.name, path: "",
+          source: node.source };
+    return buildResultRow(item, depth);
+  }
+
+  const wrap = document.createElement("div");
+  wrap.className = "tree-branch";
+
+  const head = document.createElement("div");
+  head.className = "tree-node";
+  head.style.paddingLeft = `${10 + depth * 14}px`;
+  head.setAttribute("role", "button");
+  head.setAttribute("tabindex", "0");
+  const open = expandedNodes.has(node.id);
+  head.innerHTML =
+    `<span class="tree-twisty">${open ? "▾" : "▸"}</span>` +
+    `<span class="tree-name">${escapeHtml(node.name)}</span>`;
+  wrap.appendChild(head);
+
+  const kids = document.createElement("div");
+  kids.className = "tree-children";
+  kids.hidden = !open;
+  wrap.appendChild(kids);
+
+  let loaded = false;
+  const toggle = async () => {
+    const nowOpen = kids.hidden;
+    kids.hidden = !nowOpen;
+    head.querySelector(".tree-twisty").textContent = nowOpen ? "▾" : "▸";
+    if (nowOpen) expandedNodes.add(node.id); else expandedNodes.delete(node.id);
+    if (!nowOpen || loaded) return;
+    loaded = true;
+    // One level per expansion: the whole point is never to fetch the subtree.
+    kids.innerHTML = '<p class="muted tree-loading">Loading…</p>';
+    try {
+      const params = new URLSearchParams({ node: node.id });
+      if (editingNodeId !== null) params.set("for_node", editingNodeId);
+      const res = await fetch(`/api/browse?${params}`);
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+      kids.innerHTML = "";
+      if (data.children.length === 0) {
+        kids.innerHTML = `<p class="muted tree-loading" style="padding-left:${10 + (depth + 1) * 14}px">Empty</p>`;
+        return;
+      }
+      data.children.forEach(c => kids.appendChild(buildTreeNode(c, depth + 1)));
+    } catch (err) {
+      loaded = false;
+      kids.innerHTML = `<p class="muted tree-loading">${escapeHtml(err.message)}</p>`;
+    }
+  };
+
+  head.addEventListener("click", toggle);
+  head.addEventListener("keydown", e => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); }
+  });
+  if (open) toggle();
+  return wrap;
+}
+
+// --- selection --------------------------------------------------------------
+
+function setPickerCursor(index) {
+  if (pickerActive >= 0 && pickerRows[pickerActive]) {
+    pickerRows[pickerActive].classList.remove("is-active");
+  }
+  pickerActive = Math.max(0, Math.min(index, pickerRows.length - 1));
+  const row = pickerRows[pickerActive];
+  if (row) {
+    row.classList.add("is-active");
+    row.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function movePickerCursor(delta) {
+  if (pickerRows.length === 0) return;
+  setPickerCursor(pickerActive < 0 ? 0 : pickerActive + delta);
+}
+
+function activatePickerRow(row) {
+  const item = row._item;
+  if (!item) return;
+  if (item.kind === "group") {
+    addGroupLeaf({ dn: item.dn, name: item.name });
+  } else {
+    addRefLeaf({ id: item.node_id, name: item.name });
+  }
+  rememberLeaf(item);
+
+  // Building an expression needs at least two leaves, so the picker stays put
+  // and keeps focus rather than making you reopen it for the next one.
+  row.classList.add("just-added");
+  setTimeout(() => row.classList.remove("just-added"), 400);
+  const input = document.getElementById("picker-search");
+  if (input) input.focus();
+}
+// --- save location ----------------------------------------------------------
+//
+// The mirror image of the leaf picker: type a canonical path or browse the
+// writable parts of the output hierarchy. A path that does not exist yet is
+// offered as something to create, so putting an expression in a new area is one
+// action instead of "make the folder, come back, save".
+//
+// The chosen location travels as {branch_id, segments}. The server walks the
+// segments and creates what is missing, which keeps the folder-creation
+// permission checks in one place rather than duplicating them here.
+
+function locationLabel(loc) {
+  return loc.label || "Choose a location";
+}
+
+function setSaveLocation(loc) {
+  saveLocation = loc;
+  document.getElementById("save-location-label").textContent =
+    loc ? locationLabel(loc) : "Choose a location";
+  updateSaveButton();
+}
+
+function closeSaveLocationPanel() {
+  const panel = document.getElementById("save-location-panel");
+  const btn = document.getElementById("save-location-btn");
+  if (!panel) return;
+  panel.hidden = true;
+  btn.setAttribute("aria-expanded", "false");
+}
+
+function initSaveLocation() {
+  const btn = document.getElementById("save-location-btn");
+  if (!btn) return;
+  const panel = document.getElementById("save-location-panel");
+  const input = document.getElementById("save-location-input");
+  let timer = null;
+
+  btn.addEventListener("click", e => {
+    e.stopPropagation();
+    const opening = panel.hidden;
+    panel.hidden = !opening;
+    btn.setAttribute("aria-expanded", opening ? "true" : "false");
+    if (opening) {
+      // Pre-fill with the current location so it can be edited into a
+      // neighbouring path, but list everything: filtering by what is already
+      // selected would show only the place you are trying to move away from.
+      input.value = saveLocation ? locationLabel(saveLocation) : "";
+      renderSaveLocations("");
+      input.focus();
+      input.select();
+    }
+  });
+
+  input.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(renderSaveLocations, SEARCH_DEBOUNCE_MS);
+  });
+
+  input.addEventListener("keydown", e => {
+    if (e.key === "Escape") { closeSaveLocationPanel(); btn.focus(); }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const first = panel.querySelector(".save-location-row");
+      if (first) first.click();
+    }
+  });
+
+  document.addEventListener("click", e => {
+    if (!panel.hidden && !e.target.closest(".save-location")) closeSaveLocationPanel();
+  });
+
+  loadDefaultSaveLocation();
+}
+
+async function loadDefaultSaveLocation() {
+  try {
+    const res = await fetch("/api/save-locations");
+    const data = await res.json();
+    const first = (data.locations || [])[0];
+    setSaveLocation(first || null);
+    if (!first) {
+      document.getElementById("save-location-label").textContent = "Nowhere you can write";
+    }
+  } catch {
+    setSaveLocation(null);
+  }
+}
+
+// Turn what was typed into {branch_id, segments} against a known branch.
+function parseTypedLocation(text, branches) {
+  const parts = text.split("/").map(s => s.trim()).filter(Boolean);
+  if (parts.length === 0) return null;
+  // The first segment names the output branch when it matches one; otherwise
+  // the whole path is taken as relative to the only branch available.
+  const head = parts[0].toLowerCase();
+  const named = branches.find(b => b.label.toLowerCase() === head);
+  if (named) return { branch_id: named.branch_id, segments: parts.slice(1), branchLabel: named.label };
+  if (branches.length === 1) {
+    return { branch_id: branches[0].branch_id, segments: parts, branchLabel: branches[0].label };
+  }
+  return null;
+}
+
+async function renderSaveLocations(queryOverride) {
+  const input = document.getElementById("save-location-input");
+  const listEl = document.getElementById("save-location-results");
+  const text = queryOverride !== undefined ? queryOverride : input.value.trim();
+
+  try {
+    const res = await fetch(`/api/save-locations?${new URLSearchParams({ q: text })}`);
     const data = await res.json();
     if (data.error) throw new Error(data.error);
+
     listEl.innerHTML = "";
-    data.groups.forEach(g => {
-      const item = document.createElement("div");
-      item.className = "group-item";
-      item.innerHTML = `<span class="g-name">${escapeHtml(g.name)}</span><span class="g-count">${g.member_count}</span>`;
-      item.title = g.dn;
-      item.addEventListener("click", () => addGroupLeaf(g));
-      listEl.appendChild(item);
-    });
-    if (data.groups.length === 0) {
-      listEl.innerHTML = '<p class="muted">No groups found.</p>';
+    const existing = data.locations || [];
+    existing.forEach(loc => listEl.appendChild(buildLocationRow(loc)));
+
+    // Offer to create when what was typed is a path nobody already has.
+    const branches = await knownOutputBranches();
+    const typed = text ? parseTypedLocation(text, branches) : null;
+    const alreadyThere = typed && existing.some(l =>
+      l.branch_id === typed.branch_id &&
+      l.segments.join("/").toLowerCase() === typed.segments.join("/").toLowerCase());
+
+    if (typed && typed.segments.length && !alreadyThere) {
+      const label = [typed.branchLabel, ...typed.segments].join(" / ");
+      const row = buildLocationRow(
+        { branch_id: typed.branch_id, segments: typed.segments, label },
+        `Create ${typed.segments.join(" / ")}`);
+      row.classList.add("save-location-create");
+      listEl.prepend(row);
+    }
+
+    if (!listEl.children.length) {
+      listEl.innerHTML = '<p class="muted tree-loading">Nowhere matching that you can write to.</p>';
     }
   } catch (err) {
-    listEl.innerHTML = `<p class="muted">Could not load groups: ${escapeHtml(err.message)}</p>`;
+    listEl.innerHTML = `<p class="muted tree-loading">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+let outputBranchesCache = null;
+async function knownOutputBranches() {
+  if (outputBranchesCache) return outputBranchesCache;
+  const res = await fetch("/api/save-locations");
+  const data = await res.json();
+  const seen = new Map();
+  (data.locations || []).forEach(l => {
+    const label = l.label.split(" / ")[0];
+    if (!seen.has(l.branch_id)) seen.set(l.branch_id, { branch_id: l.branch_id, label });
+  });
+  outputBranchesCache = [...seen.values()];
+  return outputBranchesCache;
+}
+
+function buildLocationRow(loc, note) {
+  const row = document.createElement("div");
+  row.className = "save-location-row";
+  row.setAttribute("role", "option");
+  row.innerHTML =
+    `<span class="row-name">${escapeHtml(loc.label)}</span>` +
+    (note ? `<span class="row-note">${escapeHtml(note)}</span>` : "");
+  row.addEventListener("click", () => {
+    setSaveLocation(loc);
+    closeSaveLocationPanel();
+    document.getElementById("save-location-btn").focus();
+  });
+  return row;
+}
+
+async function loadForEditing(nodeId) {
+  try {
+    const res = await fetch(`/api/nodes/${nodeId}`);
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+
+    editingNodeId = nodeId;
+    editingName = data.name;
+    idCounter = 0;
+    canvasNodes = [reviveNode(data.expression)];
+    selectedTopIds.clear();
+    document.getElementById("save-name").value = data.name;
+    hideDiscardConfirm();
+    renderCanvas();
+    updateEditingUi();
+    // What was just loaded is by definition unmodified.
+    markEditingBaseline();
+    // Re-fetch with the new for_node so cycle-forming targets disappear.
+    refreshPicker();
+    showSaveStatus(`Editing “${data.name}”. Click the editing badge to abandon it.`, "info");
+  } catch (err) {
+    showSaveStatus(err.message, "error");
+  }
+}
+
+// Stored trees have no client-side ids; the canvas needs them for selection.
+function reviveNode(node) {
+  const revived = { ...node, id: nextId() };
+  if (node.type === "op") revived.children = node.children.map(reviveNode);
+  return revived;
+}
+
+// --- leaving an edit --------------------------------------------------------
+//
+// The "editing" badge is the way out: clicking it abandons the edit and returns
+// to a blank canvas. Anything unsaved is worth one question first — a mis-click
+// on a small chip should not silently throw away work.
+
+function currentSerialisedState() {
+  const name = document.getElementById("save-name").value.trim();
+  const expr = canvasNodes.length === 1 ? toStoredTree(canvasNodes[0]) : null;
+  return JSON.stringify({ name, expr });
+}
+
+// Called whenever the canvas matches what is stored: on load, and after a save.
+function markEditingBaseline() {
+  editingBaseline = currentSerialisedState();
+}
+
+function hasUnsavedChanges() {
+  return editingNodeId !== null
+    && editingBaseline !== null
+    && currentSerialisedState() !== editingBaseline;
+}
+
+function requestStopEditing() {
+  if (hasUnsavedChanges()) {
+    const el = document.getElementById("discard-confirm");
+    document.getElementById("discard-message").textContent =
+      `Discard unsaved changes to “${editingName || "this expression"}”?`;
+    el.hidden = false;
+    document.getElementById("discard-yes").focus();
+    return;
+  }
+  startNewExpression();
+}
+
+function hideDiscardConfirm() {
+  document.getElementById("discard-confirm").hidden = true;
+}
+
+function startNewExpression() {
+  editingNodeId = null;
+  editingName = null;
+  editingBaseline = null;
+  hideDiscardConfirm();
+  document.getElementById("save-name").value = "";
+  clearCanvas();
+  updateEditingUi();
+  // The referenceable set widens once nothing is being edited, since the
+  // cycle exclusion no longer applies.
+  refreshPicker();
+  showSaveStatus("", null);
+}
+
+function updateEditingUi() {
+  const badge = document.getElementById("editing-badge");
+  const locationBtn = document.getElementById("save-location-btn");
+  const editing = editingNodeId !== null;
+  badge.hidden = !editing;
+  document.getElementById("editing-badge-label").textContent =
+    editing ? `editing ${editingName || ""}`.trim() : "";
+  if (!editing) hideDiscardConfirm();
+  // Editing saves in place, so the location is not a choice being made.
+  if (locationBtn) locationBtn.disabled = editing;
+  updateSaveButton();
+}
+
+function updateSaveButton() {
+  const name = document.getElementById("save-name").value.trim();
+  const haveRoot = canvasNodes.length === 1;
+  const havePlace = editingNodeId !== null || saveLocation !== null;
+  document.getElementById("save-btn").disabled = !(name && haveRoot && havePlace);
+}
+
+function showSaveStatus(message, kind) {
+  const el = document.getElementById("save-status");
+  if (!message) {
+    el.hidden = true;
+    el.textContent = "";
+    return;
+  }
+  el.hidden = false;
+  el.textContent = message;
+  el.className = `save-status save-status-${kind || "info"}`;
+}
+
+// Strip the canvas-only bookkeeping before sending a tree to the server.
+function toStoredTree(node) {
+  if (node.type === "op") {
+    return { type: "op", op: node.op, children: node.children.map(toStoredTree) };
+  }
+  if (node.type === "ref") {
+    return { type: "ref", node_id: node.node_id, name: node.name };
+  }
+  return { type: "group", dn: node.dn, name: node.name };
+}
+
+async function saveExpression() {
+  const name = document.getElementById("save-name").value.trim();
+  if (canvasNodes.length !== 1 || !name) return;
+  const expression = toStoredTree(canvasNodes[0]);
+  const btn = document.getElementById("save-btn");
+  btn.disabled = true;
+
+  try {
+    let res;
+    if (editingNodeId !== null) {
+      res = await fetch(`/api/nodes/${editingNodeId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expression, name }),
+      });
+    } else {
+      if (!saveLocation) throw new Error("Choose somewhere to save this expression");
+      res = await fetch(`/api/branches/${saveLocation.branch_id}/nodes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "expression", name, expression,
+          // Folder names rather than a parent id, so a location that does not
+          // exist yet is created as part of the same save.
+          folder_path: saveLocation.segments || [],
+        }),
+      });
+    }
+
+    const data = await res.json();
+    if (!res.ok) {
+      // The server's refusals — circular references, name clashes, permission
+      // failures — arrive as a sentence meant to be read, so show it as-is.
+      throw new Error(data.error || `Save failed (${res.status})`);
+    }
+    if (editingNodeId === null) editingNodeId = data.id;
+    editingName = name;
+    updateEditingUi();
+    // Saved state is the new baseline, so leaving now loses nothing.
+    markEditingBaseline();
+    showSaveStatus(`Saved “${name}”.`, "ok");
+    refreshPicker();
+    // A save may have created folders, so the location list is now stale.
+    outputBranchesCache = null;
+  } catch (err) {
+    showSaveStatus(err.message, "error");
+  } finally {
+    updateSaveButton();
   }
 }
 
@@ -86,12 +948,8 @@ function addGroupLeaf(g) {
   renderCanvas();
 }
 
-function addRawLeaf() {
-  const input = document.getElementById("raw-filter-input");
-  const value = input.value.trim();
-  if (!value) return;
-  canvasNodes.push({ id: nextId(), type: "raw", filter: value });
-  input.value = "";
+function addRefLeaf(expr) {
+  canvasNodes.push({ id: nextId(), type: "ref", node_id: expr.id, name: expr.name });
   renderCanvas();
 }
 
@@ -143,18 +1001,20 @@ function renderCanvas() {
   updatePreview();
   updateTextRepresentation();
   updateVisualDiagram();
+  updateSaveButton();
 }
 
 function renderNode(node, isTop) {
   const el = document.createElement("div");
   el.className = "node";
 
-  if (node.type === "group" || node.type === "raw") {
+  if (node.type === "group" || node.type === "ref") {
     el.classList.add("node-leaf");
+    if (node.type === "ref") el.classList.add("node-ref");
     const checkboxHtml = isTop ? `<input type="checkbox" data-id="${node.id}">` : "";
     const removeHtml = isTop ? `<button class="remove-btn" data-id="${node.id}" title="Remove">✕</button>` : "";
-    const label = node.type === "group" ? node.name : node.filter;
-    const typeTag = node.type === "group" ? "group" : "raw";
+    const label = nodeLabel(node);
+    const typeTag = node.type === "group" ? "group" : "expression";
     el.innerHTML = `
       ${checkboxHtml}
       <span class="leaf-label">${escapeHtml(label)}</span>
@@ -208,7 +1068,9 @@ const JOIN_WORDS = {
 };
 
 function nodeLabel(node) {
-  return node.type === "group" ? node.name : node.filter;
+  if (node.type === "group") return node.name;
+  if (node.type === "ref") return node.name || `expression #${node.node_id}`;
+  return String(node.type);
 }
 
 function describeNode(node, mode) {
@@ -328,7 +1190,7 @@ function sansTextWidth(text, fontSize) {
 }
 
 function leafKey(node) {
-  return node.type === "group" ? `g:${node.dn}` : `r:${node.filter}`;
+  return node.type === "group" ? `g:${node.dn}` : `x:${node.node_id}`;
 }
 
 function leafColor(key) {
@@ -543,20 +1405,19 @@ async function updatePreview() {
   const filterOut = document.getElementById("filter-output");
   const memberList = document.getElementById("member-list");
   const memberCount = document.getElementById("member-count");
-  const warning = document.getElementById("preview-warning");
   const copyBtn = document.getElementById("copy-btn");
 
   if (canvasNodes.length !== 1) {
     filterOut.textContent = canvasNodes.length === 0 ? "—" : "Combine all nodes into a single root to compile a filter.";
     memberList.innerHTML = '<p class="muted">Build an expression with a single root node to see a preview.</p>';
     memberCount.textContent = "";
-    warning.hidden = true;
     copyBtn.disabled = true;
     lastFilter = "";
     return;
   }
 
-  const root = canvasNodes[0];
+  // References are expanded server-side, so send the tree in its stored shape.
+  const root = toStoredTree(canvasNodes[0]);
 
   try {
     const res = await fetch("/api/preview", {
@@ -571,7 +1432,6 @@ async function updatePreview() {
     lastFilter = data.filter;
     copyBtn.disabled = false;
     memberCount.textContent = `(${data.member_count})`;
-    warning.hidden = !data.incomplete;
 
     if (data.members.length === 0) {
       memberList.innerHTML = '<p class="muted">No members match this expression.</p>';

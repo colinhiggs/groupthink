@@ -18,25 +18,110 @@
     </svg>
     <span>Set Builder</span>
   </div>
-  <div class="mode-pill {{ 'mode-mock' if mock_mode else 'mode-live' }}">
-    {{ 'mock directory' if mock_mode else 'live LDAP' }}
+  <div class="topbar-right">
+    {% if user and user.is_admin and not (session_info and session_info.impersonating) %}
+    <div class="impersonate-control">
+      <button id="impersonate-toggle" class="btn btn-ghost btn-small" aria-haspopup="true">View as…</button>
+      <div id="impersonate-panel" class="impersonate-panel">
+        <p class="impersonate-label">See the app as another user sees it. You keep
+          your own sign-in, but take on their permissions — not yours.</p>
+        <select id="impersonate-user" aria-label="Directory user to view as">
+          <option value="">Loading…</option>
+        </select>
+        <button id="impersonate-go" class="btn btn-small">View as this user</button>
+        <p id="impersonate-error" class="impersonate-error" hidden></p>
+      </div>
+    </div>
+    {% endif %}
+
+    {% if user %}
+    <div class="user-chip" tabindex="0" aria-label="Signed in as {{ user.uid }}">
+      <span class="user-dot" aria-hidden="true"></span>
+      <span class="user-uid">{{ user.uid }}</span>
+      {% if user.is_admin %}<span class="user-tag">admin</span>{% endif %}
+
+      <div class="user-popover" role="tooltip">
+        <p class="user-popover-dn">{{ user.dn }}</p>
+        {% if session_info and session_info.provider %}
+        <p class="user-popover-provider">
+          {% if session_info.impersonating %}
+            signed in as {{ session_info.real_name or session_info.real_dn }}
+            via {{ session_info.provider }}
+          {% else %}
+            via {{ session_info.provider }}{% if session_info.real_email %} · {{ session_info.real_email }}{% endif %}
+          {% endif %}
+        </p>
+        {% endif %}
+        {% if user.groups %}
+          <p class="user-popover-label">Member of {{ user.groups|length }}
+            group{{ '' if user.groups|length == 1 else 's' }}</p>
+          <ul class="user-group-list">
+            {% for g in user.groups %}
+            <li title="{{ g.dn }}">
+              <span class="ug-name">{{ g.name }}</span>
+              {% if g.is_admin %}<span class="user-tag">admin</span>{% endif %}
+            </li>
+            {% endfor %}
+          </ul>
+        {% else %}
+          <p class="user-popover-label">No group memberships</p>
+        {% endif %}
+      </div>
+    </div>
+    {% else %}
+    <div class="user-chip user-chip-anon" tabindex="0" aria-label="No acting user">
+      <span class="user-uid">not signed in</span>
+    </div>
+    {% endif %}
+
+    {% if session_info %}
+    <form method="post" action="{{ url_for('auth.logout') }}" class="logout-form">
+      <button type="submit" class="btn btn-ghost btn-small">Sign out</button>
+    </form>
+    {% endif %}
+
+    <div class="mode-pill {{ 'mode-mock' if mock_mode else 'mode-live' }}">
+      {{ 'mock directory' if mock_mode else 'live LDAP' }}
+    </div>
   </div>
 </header>
+
+{% if session_info and session_info.impersonating %}
+<div class="impersonation-bar" role="status">
+  <span class="impersonation-mark" aria-hidden="true">◑</span>
+  <span>
+    Viewing as <strong>{{ session_info.impersonated_name }}</strong> — you see exactly
+    what they see, including their permissions.
+  </span>
+  <button id="stop-impersonating-btn" class="btn btn-small">Return to {{ session_info.real_name or 'yourself' }}</button>
+</div>
+{% endif %}
 
 <main class="layout">
 
   <!-- Left: source groups from LDAP -->
-  <section class="panel panel-groups">
-    <h2>Source groups <span class="hint">from LDAP</span></h2>
-    <div id="group-list" class="group-list">
-      <p class="muted">Loading…</p>
-    </div>
+  <section class="panel panel-picker">
+    <h2>Add a leaf <span class="hint">press / to search</span></h2>
 
-    <div class="raw-leaf-form">
-      <h3>Raw filter leaf</h3>
-      <p class="hint">Add a hand-written LDAP filter as a leaf, e.g. for an attribute that isn't a group.</p>
-      <input id="raw-filter-input" type="text" placeholder="(department=Sales)">
-      <button id="add-raw-btn" class="btn btn-ghost">Add to canvas</button>
+    <div class="picker">
+      <input id="picker-search" type="search" autocomplete="off" spellcheck="false"
+             placeholder="Search, or a path like eng/platform"
+             title="Type a name, or a canonical path such as eng/platform. Attribute names may be dropped, and a trailing slash means everything underneath."
+             aria-label="Search groups and saved expressions by name or canonical path"
+             role="combobox" aria-expanded="true" aria-controls="picker-results">
+
+      <div class="picker-facets" role="tablist" aria-label="Filter by kind">
+        <button class="facet-btn active" data-facet="all" role="tab" aria-selected="true">All</button>
+        <button class="facet-btn" data-facet="group" role="tab" aria-selected="false">Groups</button>
+        <button class="facet-btn" data-facet="expression" role="tab" aria-selected="false">Expressions</button>
+      </div>
+
+      <div id="picker-results" class="picker-results" role="listbox"
+           aria-label="Groups and saved expressions">
+        <p class="muted">Loading…</p>
+      </div>
+
+      <p id="picker-note" class="picker-note" hidden></p>
     </div>
   </section>
 
@@ -74,6 +159,41 @@
       <p class="muted empty-hint">Add groups from the left to start building an expression.</p>
     </div>
 
+    <div class="save-bar">
+      <div class="save-row">
+        <button id="editing-badge" class="editing-badge" type="button" hidden
+                title="Stop editing this expression and start a new one">
+          <span id="editing-badge-label">editing</span>
+          <span class="editing-badge-x" aria-hidden="true">✕</span>
+        </button>
+        <input id="save-name" type="text" placeholder="Expression name">
+
+        <div class="save-location">
+          <button id="save-location-btn" class="btn btn-ghost btn-small" aria-haspopup="true"
+                  aria-expanded="false">
+            <span id="save-location-label">Choose a location</span>
+            <span class="save-location-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="save-location-panel" class="save-location-panel" hidden>
+            <input id="save-location-input" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="Type a path, e.g. Published sets/access"
+                   aria-label="Save location path">
+            <div id="save-location-results" class="save-location-results" role="listbox"></div>
+          </div>
+        </div>
+
+        <button id="save-btn" class="btn btn-ghost btn-small" disabled>Save</button>
+      </div>
+
+      <div id="discard-confirm" class="discard-confirm" role="alertdialog" hidden>
+        <span id="discard-message"></span>
+        <button id="discard-yes" class="btn btn-small">Discard changes</button>
+        <button id="discard-no" class="btn btn-ghost btn-small">Keep editing</button>
+      </div>
+
+      <p id="save-status" class="save-status" hidden></p>
+    </div>
+
     <div class="text-rep">
       <h2 class="text-rep-heading">Description <span class="hint">plain-language equivalent</span></h2>
       <div class="text-rep-toggle" role="tablist">
@@ -105,10 +225,6 @@
     <button id="copy-btn" class="btn btn-ghost btn-small" disabled>Copy filter</button>
 
     <h2 class="preview-heading">Resolved members <span id="member-count" class="hint"></span></h2>
-    <div id="preview-warning" class="warning" hidden>
-      This expression includes a raw filter leaf, which can't be resolved to
-      real members here — the count below only reflects group-based leaves.
-    </div>
     <div id="member-list" class="member-list">
       <p class="muted">Build an expression with a single root node to see a preview.</p>
     </div>

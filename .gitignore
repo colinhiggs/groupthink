@@ -12,6 +12,11 @@ env/
 .env
 *.env
 
+# Local database
+*.db
+*.sqlite
+*.sqlite3
+
 # Distribution / packaging
 build/
 dist/

@@ -1,24 +1,624 @@
+import datetime
+import logging
 import os
+import re
 
-from flask import Flask, jsonify, request, render_template
+from flask import Flask, g, jsonify, redirect, request, render_template, url_for
 
+import auth
+import config
+import db
 import ldap_client
 import set_expr
+import store
+
+logging.basicConfig(level=logging.INFO)
 
 app = Flask(__name__)
 
+_cfg = config.current()
+app.secret_key = _cfg.secret_key
+# Secure cookies are TLS-only. Getting this wrong fails silently in both
+# directions — on in plain http and the session cookie never comes back, off
+# behind TLS and it can travel in clear — so it follows whether this is a
+# development run, and SETBUILDER_SECURE_COOKIES overrides when that guess is
+# wrong (a dev run behind a TLS proxy, say).
+_secure_override = os.environ.get("SETBUILDER_SECURE_COOKIES")
+_secure_cookies = (not _cfg.mock_login if _secure_override is None
+                   else _secure_override.lower() not in ("0", "false", "no"))
+
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    # Lax rather than Strict: the OAuth callback is a top-level navigation back
+    # from the provider, and Strict would withhold the cookie on that hop, so
+    # the state stored before the redirect would appear to be missing. Lax also
+    # blocks the cookie on cross-site POSTs, which is what stands in for CSRF
+    # tokens here.
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=_secure_cookies,
+    PERMANENT_SESSION_LIFETIME=datetime.timedelta(hours=12),
+)
+
+if _cfg.secret_key_is_ephemeral:
+    if _cfg.oauth:
+        raise SystemExit(
+            f"{config.ENV_SECRET_KEY} must be set when an OAuth provider is configured — "
+            "sessions are the authentication boundary, and a key regenerated on every "
+            "restart would sign users out and cannot be shared across processes."
+        )
+    app.logger.warning(
+        "%s is not set; using a random key. Sessions will not survive a restart "
+        "and will not work across multiple processes.", config.ENV_SECRET_KEY
+    )
+
+# Endpoints reachable without a session. Everything else requires one.
+PUBLIC_ENDPOINTS = {"auth.login", "auth.start", "auth.callback", "auth.mock_login", "static"}
+
+
+# ---------------------------------------------------------------------------
+# Request-scoped database connection
+# ---------------------------------------------------------------------------
+
+def get_conn():
+    if "db" not in g:
+        g.db = db.connect()
+    return g.db
+
+
+@app.teardown_appcontext
+def _close_conn(exc):
+    conn = g.pop("db", None)
+    if conn is None:
+        return
+    try:
+        if exc is None:
+            conn.commit()
+        else:
+            conn.rollback()
+    finally:
+        conn.close()
+
+
+@app.errorhandler(store.StoreError)
+def _handle_store_error(e):
+    # Roll back before responding: a refusal part-way through a multi-statement
+    # change must not leave the earlier statements committed by the teardown.
+    conn = g.get("db")
+    if conn is not None:
+        conn.rollback()
+    status = {
+        store.NotFound: 404,
+        store.PermissionDenied: 403,
+        store.Conflict: 409,
+    }.get(type(e), 400)
+    return jsonify({"error": str(e)}), status
+
+
+# ---------------------------------------------------------------------------
+# Principal
+# ---------------------------------------------------------------------------
+
+
+def current_principal():
+    """
+    The principal this request acts as — the signed-in user, or whoever they are
+    impersonating. Authorisation everywhere else is expressed in terms of this.
+    """
+    return auth.current_principal()
+
+
+@app.before_request
+def _require_sign_in():
+    """
+    Nothing but the sign-in flow itself is reachable without a session.
+
+    A browser navigation is redirected to the sign-in page; an API call gets a
+    401 with a JSON body, because redirecting fetch() to an HTML page produces a
+    confusing parse error rather than a usable message.
+    """
+    if request.endpoint in PUBLIC_ENDPOINTS or request.endpoint is None:
+        return None
+    if auth.signed_in():
+        return None
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Not signed in", "login_url": url_for("auth.login")}), 401
+    return redirect(url_for("auth.login"))
+
+
+def rdn_value(dn):
+    """The value of a DN's first component: 'cn=eng,ou=x' -> 'eng'."""
+    head = str(dn).split(",")[0]
+    _, _, value = head.partition("=")
+    return value.strip() or str(dn)
+
+
+def display_uid(dn):
+    """
+    The uid to show for a user DN.
+
+    Prefers an explicit uid= component wherever it appears, and falls back to
+    the first RDN's value so a cn=-style DN still shows something useful. This
+    is naive DN splitting for display only — never use it to compare DNs, which
+    is what config.normalize_identifier is for.
+    """
+    for part in str(dn).split(","):
+        attr, _, value = part.strip().partition("=")
+        if attr.strip().lower() == "uid" and value.strip():
+            return value.strip()
+    return rdn_value(dn)
+
+
+def principal_summary():
+    """
+    Who the page is acting as, for the header. None when no user is configured,
+    which is the normal state against a real directory with no authentication
+    layer in front — the page still renders, it just says so.
+    """
+    try:
+        principal = current_principal()
+    except store.StoreError:
+        return None
+
+    admin_key = config.current().admin_group_key
+    groups = [
+        {"dn": g, "name": rdn_value(g),
+         "is_admin": config.normalize_identifier(g) == admin_key}
+        for g in principal.group_dns
+    ]
+    # Administrative group first, then alphabetical — it is the one that changes
+    # what the user can do, so it should not be hunted for in a long list.
+    groups.sort(key=lambda g: (not g["is_admin"], g["name"].lower()))
+
+    return {
+        "dn": principal.dn,
+        "uid": display_uid(principal.dn),
+        "groups": groups,
+        "is_admin": principal.is_admin,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pages
+# ---------------------------------------------------------------------------
 
 @app.get("/")
 def index():
-    return render_template("index.html", mock_mode=ldap_client.USE_MOCK)
+    return render_template(
+        "index.html",
+        mock_mode=ldap_client.USE_MOCK,
+        user=principal_summary(),
+        session_info=auth.session_summary(),
+    )
 
 
-@app.get("/api/groups")
-def api_groups():
-    try:
-        return jsonify({"groups": ldap_client.list_groups()})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 502
+# ---------------------------------------------------------------------------
+# Impersonation
+# ---------------------------------------------------------------------------
+
+@app.get("/api/users")
+def api_users():
+    """Directory users, for the impersonation picker. Administrative."""
+    principal = auth.real_principal()
+    if not principal.is_admin:
+        raise store.PermissionDenied("Only administrators may list directory users")
+    return jsonify({"users": ldap_client.list_users()})
+
+
+@app.post("/api/impersonate")
+def api_impersonate():
+    """Body: {"user_dn": "..."} — act as another user."""
+    body = request.get_json(force=True, silent=True) or {}
+    auth.start_impersonating(body.get("user_dn"))
+    return jsonify({"ok": True, "session": auth.session_summary()})
+
+
+@app.delete("/api/impersonate")
+def api_stop_impersonating():
+    auth.stop_impersonating()
+    return jsonify({"ok": True, "session": auth.session_summary()})
+
+
+# ---------------------------------------------------------------------------
+# Source groups and expression preview (unchanged behaviour)
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Leaf picker: search and browse
+# ---------------------------------------------------------------------------
+#
+# Both endpoints are bounded and permission-filtered on this side. The browser
+# never receives the whole directory, and never decides what may be seen.
+
+def _server_dict(row):
+    return {"uri": row["uri"], "bind_dn": row["bind_dn"],
+            "bind_password_env": row["bind_password_env"], "start_tls": row["start_tls"]}
+
+
+# --- canonical-name paths ---------------------------------------------------
+#
+# A DN reads most-significant-last and repeats its attribute names:
+#
+#     cn=platform,ou=eng,ou=groups,dc=example,dc=com
+#
+# Active Directory's canonicalName says the same thing the way people say it:
+#
+#     example.com/groups/eng/platform
+#
+# The search box accepts that form. Attribute names may be dropped, any suffix
+# of the path will do, and the segments need not be contiguous — so all of
+# "eng/platform", "groups/eng/platform", "ou=eng/cn=platform" and
+# "example.com/platform" find the same group. A trailing slash drops the leaf
+# requirement, so "eng/" means everything underneath ou=eng.
+
+
+def canonical_segments(dn):
+    """
+    ['example.com', 'groups', 'eng', 'platform'] for a DN.
+
+    Domain components collapse into one dotted segment the way AD shows them;
+    everything else keeps its own segment, reversed into most-significant-first
+    order with the attribute names dropped.
+    """
+    values, domain_parts = [], []
+    for rdn in [r.strip() for r in str(dn).split(",") if r.strip()]:
+        attr, _, value = rdn.partition("=")
+        if attr.strip().lower() == "dc":
+            domain_parts.append(value.strip())
+        else:
+            values.append(value.strip())
+    segments = list(reversed(values))
+    return ([".".join(domain_parts)] if domain_parts else []) + segments
+
+
+def _segment_score(candidate, token):
+    """How one path segment matches one typed segment; None for no match."""
+    c, t = candidate.lower(), token.lower()
+    if c == t:
+        return 0
+    if c.startswith(t):
+        return 1
+    if re.search(r"\b" + re.escape(t), c):
+        return 2
+    if t in c:
+        return 3
+    return None
+
+
+def parse_path_query(query):
+    """
+    Split a slash query into (ancestor tokens, leaf token).
+
+    'attr=' is stripped from each segment, so 'ou=eng/cn=plat' and 'eng/plat'
+    are the same query. A trailing slash yields a leaf of None, meaning
+    "anything under here".
+    """
+    raw = [p.strip() for p in query.split("/")]
+    parts = [(p.partition("=")[2].strip() if "=" in p else p) for p in raw]
+    trailing = bool(parts) and parts[-1] == ""
+    parts = [p for p in parts if p]
+    if not parts:
+        return None, None
+    if trailing:
+        return parts, None
+    return parts[:-1], parts[-1]
+
+
+def _canonical_path_score(segments, query):
+    """
+    Score a candidate against a slash query, or None if it does not match.
+
+    Ancestor tokens must appear in order but need not be adjacent, which is
+    what lets a short suffix of a long path work. The rank comes from how the
+    final token meets the leaf name, matching the whole-word search below.
+    """
+    if not segments:
+        return None
+    ancestors, leaf_token = parse_path_query(query)
+    if ancestors is None:
+        return None
+
+    if leaf_token is None:
+        leaf_score = 4                      # "everything under here"
+    else:
+        leaf_score = _segment_score(segments[-1], leaf_token)
+        if leaf_score is None:
+            return None
+
+    # Only the segments above the leaf can satisfy ancestor tokens, so "plat/"
+    # does not match the platform group itself.
+    pool, i = segments[:-1], 0
+    for token in ancestors:
+        matched = False
+        while i < len(pool):
+            found = _segment_score(pool[i], token) is not None
+            i += 1
+            if found:
+                matched = True
+                break
+        if not matched:
+            return None
+    return leaf_score
+
+
+def _match_score(name, path, query, segments=None):
+    """
+    How well one candidate matches, lower being better, or None for no match.
+
+    A query containing '/' is read as a canonical-name path. Otherwise every
+    whitespace-separated token has to appear somewhere in the name or the path,
+    so "eng contract" finds a contractors group under eng. Either way the rank
+    comes from how the leading token meets the *name*, which is what the reader
+    is looking at.
+    """
+    if not query:
+        return 5
+    if "/" in query:
+        return _canonical_path_score(segments or [], query)
+
+    hay_name = name.lower()
+    hay_all = f"{name} {path}".lower()
+    tokens = query.lower().split()
+    if not all(t in hay_all for t in tokens):
+        return None
+    first = tokens[0]
+    if hay_name == first:
+        return 0
+    if hay_name.startswith(first):
+        return 1
+    if re.search(r"\b" + re.escape(first), hay_name):
+        return 2
+    if first in hay_name:
+        return 3
+    return 4
+
+
+def directory_term(query):
+    """
+    The part of a query worth sending to the directory.
+
+    A path query like 'eng/platform' would match nothing as an LDAP substring
+    filter, so only the leaf token goes to the server and the ancestors are
+    applied here afterwards.
+    """
+    if "/" not in query:
+        return query
+    _, leaf = parse_path_query(query)
+    return leaf or ""
+
+
+def _relative_path(dn, base_dn):
+    """
+    'eng' — where a group sits inside its source branch, in the same slash form
+    the search box accepts, so the results show you what you could have typed.
+    """
+    if not dn.lower().endswith(base_dn.lower()):
+        return ""
+    remainder = dn[: max(0, len(dn) - len(base_dn) - 1)]
+    rdns = [p.strip() for p in remainder.split(",")[1:] if p.strip()]
+    values = [r.partition("=")[2].strip() or r for r in rdns]
+    return " / ".join(reversed(values))
+
+
+def _search_groups(conn, principal, query, limit):
+    """Matching source groups from every source branch this principal can read."""
+    results = []
+    term = directory_term(query)
+    for branch in store.readable_source_branches(conn, principal):
+        server = _server_dict(store.get_server(conn, branch["server_id"]))
+        try:
+            found = ldap_client.search_groups(term, branch["base_dn"], limit=limit, server=server)
+        except Exception as e:
+            app.logger.warning("group search failed on %s: %s", branch["label"], e)
+            continue
+        for g in found:
+            # A branch-level grant may still be narrowed to a subtree, so each
+            # hit is checked rather than assumed.
+            if not store.can_read_source_dn(conn, principal, g["dn"]):
+                continue
+            path = _relative_path(g["dn"], branch["base_dn"])
+            score = _match_score(g["name"], path, query, canonical_segments(g["dn"]))
+            if score is None:
+                continue
+            results.append({
+                "kind": "group", "dn": g["dn"], "name": g["name"],
+                "path": path, "source": branch["label"],
+                "member_count": g.get("member_count"),
+                "_score": score,
+            })
+    return results
+
+
+def _search_expressions(conn, principal, query, limit, for_node):
+    """Matching saved expressions, minus anything that would be circular."""
+    forbidden = (store.forbidden_reference_targets(conn, for_node)
+                 if for_node is not None else set())
+    branches = {b["id"]: b["label"] for b in store.list_branches(conn, store.OUTPUT)}
+    results = []
+    for node_id, entry in store.accessible_expression_index(conn, principal).items():
+        row = entry["row"]
+        if row["kind"] != store.EXPRESSION or node_id in forbidden:
+            continue
+        path = " / ".join(entry["path_names"][:-1])
+        label = branches.get(row["branch_id"], "")
+        # An expression's canonical path is its output branch followed by the
+        # folders it sits in — the same shape a group's DN gives.
+        segments = ([label] if label else []) + entry["path_names"]
+        score = _match_score(row["name"], path, query, segments)
+        if score is None:
+            continue
+        results.append({
+            "kind": "expression", "node_id": node_id, "name": row["name"],
+            "path": path, "source": branches.get(row["branch_id"], ""),
+            "access": entry["access"], "description": row["description"],
+            "_score": score,
+        })
+    return results
+
+
+@app.get("/api/search")
+def api_search():
+    """
+    Leaves this principal may add, ranked. Query params:
+
+      q          search text; empty returns the first page of everything
+      kind       'all' (default), 'group' or 'expression'
+      for_node   the expression being edited, so its cycle-forming
+                 references are left out of the results
+      limit      capped server-side
+    """
+    conn, principal = get_conn(), current_principal()
+    query = (request.args.get("q") or "").strip()
+    kind = request.args.get("kind", "all")
+    for_node = request.args.get("for_node", type=int)
+    limit = max(1, min(request.args.get("limit", default=50, type=int),
+                       ldap_client.MAX_SEARCH_LIMIT))
+
+    # Ask each source for one more than we intend to show. Capping at the source
+    # would make truncation undetectable — the page would always look complete.
+    results = []
+    if kind in ("all", "group"):
+        results += _search_groups(conn, principal, query, limit + 1)
+    if kind in ("all", "expression"):
+        results += _search_expressions(conn, principal, query, limit + 1, for_node)
+
+    results.sort(key=lambda r: (r["_score"], r["name"].lower()))
+    truncated = len(results) > limit
+    for r in results:
+        r.pop("_score", None)
+    return jsonify({"results": results[:limit], "truncated": truncated, "query": query})
+
+
+@app.get("/api/browse")
+def api_browse():
+    """
+    One level of the browse tree.
+
+    `node` is an opaque id from a previous response — 'src:<branch>:<dn>' or
+    'exp:<branch>:<node_id>'. Without it, the roots are returned: one per
+    readable source branch and one per output branch holding expressions.
+    """
+    conn, principal = get_conn(), current_principal()
+    node = request.args.get("node")
+
+    if not node:
+        roots = []
+        for b in store.readable_source_branches(conn, principal):
+            roots.append({"id": f"src:{b['id']}:{b['base_dn']}", "name": b["label"],
+                          "type": "container", "source": b["label"], "expandable": True})
+        index = store.accessible_expression_index(conn, principal)
+        used_branches = {e["row"]["branch_id"] for e in index.values()}
+        for b in store.list_branches(conn, store.OUTPUT):
+            if b["id"] in used_branches and b["mirror_of_id"] is None:
+                roots.append({"id": f"exp:{b['id']}:", "name": b["label"],
+                              "type": "container", "source": b["label"], "expandable": True})
+        return jsonify({"children": roots})
+
+    scope, _, rest = node.partition(":")
+    branch_id, _, target = rest.partition(":")
+    branch = store.get_branch(conn, int(branch_id))
+
+    if scope == "src":
+        if not store.source_access(conn, principal, branch["id"]):
+            raise store.PermissionDenied("You cannot read that source branch")
+        if not store.can_read_source_dn(conn, principal, target) and target != branch["base_dn"]:
+            raise store.PermissionDenied("You cannot read that part of the directory")
+        server = _server_dict(store.get_server(conn, branch["server_id"]))
+        level = ldap_client.list_children(target, server=server)
+        children = [{"id": f"src:{branch['id']}:{c['dn']}", "name": c["name"],
+                     "type": "container", "expandable": True} for c in level["containers"]]
+        children += [{"id": f"src:{branch['id']}:{g['dn']}", "name": g["name"],
+                      "type": "group", "dn": g["dn"], "member_count": g["member_count"],
+                      "source": branch["label"], "expandable": False}
+                     for g in level["groups"]
+                     if store.can_read_source_dn(conn, principal, g["dn"])]
+        return jsonify({"children": children})
+
+    if scope == "exp":
+        index = store.accessible_expression_index(conn, principal)
+        parent_id = int(target) if target else None
+        forbidden = set()
+        for_node = request.args.get("for_node", type=int)
+        if for_node is not None:
+            forbidden = store.forbidden_reference_targets(conn, for_node)
+        children = []
+        for node_id, entry in index.items():
+            row = entry["row"]
+            if row["branch_id"] != branch["id"] or row["parent_id"] != parent_id:
+                continue
+            if row["kind"] == store.EXPRESSION and node_id in forbidden:
+                continue
+            children.append({
+                "id": f"exp:{branch['id']}:{node_id}", "name": row["name"],
+                "type": "folder" if row["kind"] == store.FOLDER else "expression",
+                "node_id": node_id, "source": branch["label"],
+                "expandable": row["kind"] == store.FOLDER,
+            })
+        children.sort(key=lambda c: (c["type"] != "folder", c["name"].lower()))
+        return jsonify({"children": children})
+
+    raise store.Conflict(f"Unknown browse scope: {scope!r}")
+
+
+@app.post("/api/leaves/resolve")
+def api_resolve_leaves():
+    """
+    Re-check a list of remembered leaves and return the ones still usable.
+
+    The browser keeps a recently-used list, which can go stale: a group may be
+    removed, an expression deleted, a permission revoked, or a reference may
+    have become circular. Recents are therefore resolved here rather than
+    trusted, so a stale entry disappears instead of failing on use.
+    """
+    conn, principal = get_conn(), current_principal()
+    body = request.get_json(force=True, silent=True) or {}
+    items = body.get("items") or []
+    for_node = body.get("for_node")
+
+    wanted_dns = {i.get("dn") for i in items if i.get("kind") == "group" and i.get("dn")}
+    wanted_nodes = {i.get("node_id") for i in items if i.get("kind") == "expression"}
+
+    resolved = {}
+    for branch in store.readable_source_branches(conn, principal):
+        server = _server_dict(store.get_server(conn, branch["server_id"]))
+        for dn in list(wanted_dns):
+            if not store.dn_within(dn, branch["base_dn"]):
+                continue
+            if not store.can_read_source_dn(conn, principal, dn):
+                continue
+            try:
+                found = ldap_client.group_display(dn, server=server)
+            except Exception:
+                continue
+            if found:
+                resolved[("group", dn)] = {
+                    "kind": "group", "dn": dn, "name": found["name"],
+                    "path": _relative_path(dn, branch["base_dn"]),
+                    "source": branch["label"], "member_count": found.get("member_count"),
+                }
+
+    if wanted_nodes:
+        forbidden = (store.forbidden_reference_targets(conn, for_node)
+                     if for_node is not None else set())
+        branches = {b["id"]: b["label"] for b in store.list_branches(conn, store.OUTPUT)}
+        index = store.accessible_expression_index(conn, principal)
+        for node_id in wanted_nodes:
+            entry = index.get(node_id)
+            if entry is None or entry["row"]["kind"] != store.EXPRESSION or node_id in forbidden:
+                continue
+            resolved[("expression", node_id)] = {
+                "kind": "expression", "node_id": node_id, "name": entry["row"]["name"],
+                "path": " / ".join(entry["path_names"][:-1]),
+                "source": branches.get(entry["row"]["branch_id"], ""),
+                "access": entry["access"],
+            }
+
+    # Preserve the order the caller sent, which is most-recent-first.
+    out = []
+    for item in items:
+        key = ("group", item.get("dn")) if item.get("kind") == "group" else ("expression", item.get("node_id"))
+        if key in resolved:
+            out.append(resolved.pop(key))
+    return jsonify({"items": out})
 
 
 @app.post("/api/preview")
@@ -27,21 +627,30 @@ def api_preview():
     Body: {"tree": <expression tree>}
     Returns the compiled LDAP filter, the resolved member list (computed
     directly in Python from real group membership), and a count.
+
+    References to saved expressions are expanded through the store, and each
+    expansion is an authorised read — so a preview can never show membership
+    the caller could not have read directly.
     """
     body = request.get_json(force=True, silent=True) or {}
     tree = body.get("tree")
     if not tree:
         return jsonify({"error": "Missing 'tree' in request body"}), 400
 
+    conn, principal = get_conn(), current_principal()
+    resolve = store.resolver_for(conn, principal)
+
     try:
-        ldap_filter = set_expr.compile_filter(tree)
+        ldap_filter = set_expr.compile_filter(tree, resolve)
     except set_expr.ExprError as e:
         return jsonify({"error": f"Could not compile filter: {e}"}), 400
 
     try:
-        member_dns = set_expr.evaluate(tree, ldap_client.group_members)
+        member_dns = set_expr.evaluate(tree, ldap_client.group_members, resolve)
     except set_expr.ExprError as e:
         return jsonify({"error": f"Could not evaluate expression: {e}"}), 400
+    except store.StoreError:
+        raise
     except Exception as e:
         return jsonify({"error": f"LDAP lookup failed: {e}"}), 502
 
@@ -51,8 +660,293 @@ def api_preview():
         "filter": ldap_filter,
         "member_count": len(members),
         "members": members,
-        "incomplete": set_expr.has_raw_leaf(tree),
     })
+
+
+@app.post("/api/expressions/validate")
+def api_validate_expression():
+    """
+    Body: {"expression": <tree>, "node_id": <id being edited, optional>}
+
+    The same checks the save would run, without saving. The browser calls this
+    as an expression is built so a problem surfaces immediately.
+    """
+    conn, principal = get_conn(), current_principal()
+    body = request.get_json(force=True, silent=True) or {}
+    expr = body.get("expression")
+    if not expr:
+        return jsonify({"error": "Missing 'expression'"}), 400
+    try:
+        set_expr.validate_structure(expr)
+    except set_expr.ExprError as e:
+        return jsonify({"ok": False, "error": str(e)}), 200
+
+    try:
+        store.validate_expression_sources(conn, principal, expr)
+        store.validate_expression_references(conn, principal, expr, node_id=body.get("node_id"))
+    except store.StoreError as e:
+        return jsonify({"ok": False, "error": str(e)}), 200
+    return jsonify({"ok": True})
+
+
+@app.get("/api/nodes/<int:node_id>/dependents")
+def api_node_dependents(node_id):
+    """Which saved expressions read this one — what an edit here would affect."""
+    conn, principal = get_conn(), current_principal()
+    store.require_expression_access(conn, principal, node_id, store.READ)
+    ids = store.dependents_closure(conn, node_id)
+    names = []
+    for nid in sorted(ids):
+        row = store._node_or_none(conn, nid)
+        if row is not None and store.expression_access(conn, principal, nid):
+            names.append({"id": row["id"], "name": row["name"]})
+    return jsonify({"dependents": names, "count": len(ids)})
+
+
+# ---------------------------------------------------------------------------
+# Saved expressions
+# ---------------------------------------------------------------------------
+
+def _branch_json(row):
+    return {
+        "id": row["id"],
+        "server_id": row["server_id"],
+        "base_dn": row["base_dn"],
+        "role": row["role"],
+        "label": row["label"],
+        "mirror_of_id": row["mirror_of_id"],
+        "is_mirror": row["mirror_of_id"] is not None,
+    }
+
+
+@app.get("/api/branches")
+def api_branches():
+    conn, principal = get_conn(), current_principal()
+    sources = [_branch_json(b) for b in store.readable_source_branches(conn, principal)]
+    outputs = [_branch_json(b) for b in store.list_branches(conn, store.OUTPUT)]
+    for b in outputs:
+        b["publishes_to"] = [t["id"] for t in store.publication_targets(conn, b["id"])]
+    return jsonify({"sources": sources, "outputs": outputs, "is_admin": principal.is_admin})
+
+
+@app.get("/api/save-locations")
+def api_save_locations():
+    """
+    Places this principal may save an expression, searchable by the same
+    canonical path syntax the leaf picker accepts.
+
+    Only folders are offered — an expression cannot contain another node — and
+    only ones the principal can write to. A branch root appears only for an
+    administrator, matching who create_folder would actually let create there.
+    """
+    conn, principal = get_conn(), current_principal()
+    query = (request.args.get("q") or "").strip()
+    limit = max(1, min(request.args.get("limit", default=50, type=int),
+                       ldap_client.MAX_SEARCH_LIMIT))
+
+    branch_labels = {b["id"]: b["label"] for b in store.list_primary_output_branches(conn)}
+    locations = []
+    if principal.is_admin:
+        for branch_id, label in branch_labels.items():
+            locations.append({"branch_id": branch_id, "segments": [],
+                              "label": label, "path": ""})
+
+    for entry in store.accessible_expression_index(conn, principal).values():
+        row = entry["row"]
+        if row["kind"] != store.FOLDER or entry["access"] != store.WRITE:
+            continue
+        if row["branch_id"] not in branch_labels:
+            continue
+        names = entry["path_names"]
+        locations.append({
+            "branch_id": row["branch_id"], "segments": names,
+            "label": " / ".join([branch_labels[row["branch_id"]]] + names),
+            "path": " / ".join(names),
+        })
+
+    scored = []
+    for loc in locations:
+        label = branch_labels[loc["branch_id"]]
+        leaf = loc["segments"][-1] if loc["segments"] else label
+        segments = [label] + loc["segments"]
+        score = _match_score(leaf, loc["path"], query, segments)
+        if score is None:
+            continue
+        scored.append((score, loc["label"].lower(), loc))
+    scored.sort(key=lambda s: (s[0], s[1]))
+
+    return jsonify({"locations": [loc for _, _, loc in scored[:limit]],
+                    "truncated": len(scored) > limit})
+
+
+@app.get("/api/branches/<int:branch_id>/tree")
+def api_branch_tree(branch_id):
+    conn, principal = get_conn(), current_principal()
+    return jsonify({"tree": store.visible_tree(conn, principal, branch_id)})
+
+
+@app.post("/api/branches/<int:branch_id>/nodes")
+def api_create_node(branch_id):
+    """
+    Body: {kind, name, parent_id? | folder_path?, expression?, owner_dn?, description?}
+
+    `folder_path` is a list of folder names from the branch root — the same
+    hierarchy the location picker shows. Any that do not exist yet are created
+    on the way down, so saving into a new area is one action rather than
+    "make the folder, then come back and save". Every folder created goes
+    through the usual permission check, and the whole walk shares this
+    request's transaction, so a refusal part-way leaves nothing behind.
+    """
+    conn, principal = get_conn(), current_principal()
+    body = request.get_json(force=True, silent=True) or {}
+    kind = body.get("kind", store.EXPRESSION)
+    name = (body.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "A name is required"}), 400
+
+    parent_id = body.get("parent_id")
+    if body.get("folder_path") is not None:
+        parent_id = store.resolve_folder_path(
+            conn, principal, branch_id, body["folder_path"], create=True)
+
+    common = dict(parent_id=parent_id, owner_dn=body.get("owner_dn"),
+                  description=body.get("description"))
+    if kind == store.FOLDER:
+        node_id = store.create_folder(conn, principal, branch_id, name, **common)
+    else:
+        node_id = store.create_expression(conn, principal, branch_id, name,
+                                          body.get("expression"), **common)
+    conn.commit()
+    return jsonify({"id": node_id}), 201
+
+
+@app.get("/api/nodes/<int:node_id>")
+def api_get_node(node_id):
+    conn, principal = get_conn(), current_principal()
+    node = store.get_node(conn, node_id)
+    store.require_expression_access(conn, principal, node_id, store.READ)
+    return jsonify({
+        "id": node["id"],
+        "branch_id": node["branch_id"],
+        "parent_id": node["parent_id"],
+        "name": node["name"],
+        "kind": node["kind"],
+        "owner_dn": node["owner_dn"],
+        "description": node["description"],
+        "expression": store.node_expression(conn, principal, node_id),
+        "updated_at": node["updated_at"],
+    })
+
+
+@app.put("/api/nodes/<int:node_id>")
+def api_update_node(node_id):
+    conn, principal = get_conn(), current_principal()
+    body = request.get_json(force=True, silent=True) or {}
+    store.update_expression(conn, principal, node_id,
+                            expr=body.get("expression"),
+                            name=body.get("name"),
+                            description=body.get("description"))
+    if "owner_dn" in body:
+        store.set_owner(conn, principal, node_id, body["owner_dn"])
+    if "parent_id" in body:
+        store.move_node(conn, principal, node_id, body["parent_id"])
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/nodes/<int:node_id>")
+def api_delete_node(node_id):
+    conn, principal = get_conn(), current_principal()
+    store.delete_node(conn, principal, node_id)
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# Permissions
+# ---------------------------------------------------------------------------
+
+def _permission_json(row):
+    return {
+        "id": row["id"],
+        "group_dn": row["group_dn"],
+        "access": row["access"],
+        "source_branch_id": row["source_branch_id"],
+        "source_scope_dn": row["source_scope_dn"],
+        "expression_node_id": row["expression_node_id"],
+        "granted_by": row["granted_by"],
+    }
+
+
+@app.get("/api/permissions")
+def api_list_permissions():
+    conn, principal = get_conn(), current_principal()
+    node_id = request.args.get("node_id", type=int)
+    branch_id = request.args.get("source_branch_id", type=int)
+    if node_id is not None:
+        store.require_expression_access(conn, principal, node_id, store.READ)
+    elif not principal.is_admin:
+        raise store.PermissionDenied("Listing all permissions requires the administrative group")
+    rows = store.list_permissions(conn, node_id=node_id, source_branch_id=branch_id)
+    return jsonify({"permissions": [_permission_json(r) for r in rows]})
+
+
+@app.post("/api/permissions")
+def api_grant_permission():
+    """Body: {group_dn, access, expression_node_id} or
+             {group_dn, source_branch_id, source_scope_dn?}"""
+    conn, principal = get_conn(), current_principal()
+    body = request.get_json(force=True, silent=True) or {}
+    group_dn = (body.get("group_dn") or "").strip()
+    if not group_dn:
+        return jsonify({"error": "group_dn is required"}), 400
+
+    if body.get("expression_node_id") is not None:
+        pid = store.grant_expression_access(conn, principal, group_dn,
+                                            body["expression_node_id"],
+                                            body.get("access", store.READ))
+    elif body.get("source_branch_id") is not None:
+        pid = store.grant_source_read(conn, principal, group_dn,
+                                      body["source_branch_id"],
+                                      body.get("source_scope_dn"))
+    else:
+        return jsonify({"error": "Give either expression_node_id or source_branch_id"}), 400
+    conn.commit()
+    return jsonify({"id": pid}), 201
+
+
+@app.delete("/api/permissions/<int:permission_id>")
+def api_revoke_permission(permission_id):
+    conn, principal = get_conn(), current_principal()
+    store.revoke_permission(conn, principal, permission_id)
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# Startup
+# ---------------------------------------------------------------------------
+
+def seed_mock_directory():
+    """
+    Give the mock directory one source branch and one output branch, so a fresh
+    checkout can actually save something. Only runs against the mock directory
+    and only while the database has no servers in it.
+    """
+    if not ldap_client.USE_MOCK:
+        return
+    with db.session() as conn:
+        if store.list_servers(conn):
+            return
+        admin = store.Principal.create("system", [config.current().admin_group])
+        server = store.add_server(conn, admin, "mock", "ldap://mock.example.com")
+        store.add_branch(conn, admin, server, "ou=groups,dc=example,dc=com", store.SOURCE, "Mock groups")
+        store.add_branch(conn, admin, server, "ou=sets,dc=example,dc=com", store.OUTPUT, "Published sets")
+
+
+db.bootstrap()
+seed_mock_directory()
+auth.init_app(app)
 
 
 if __name__ == "__main__":

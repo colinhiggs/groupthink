@@ -1,0 +1,1091 @@
+"""
+Data access and the authorisation model for saved set expressions.
+
+Every read and write goes through a Principal — the acting user plus the groups
+they belong to — and the functions here decide what that principal may see or
+change. The rules, in the order they are applied:
+
+  1. The administrative group named in the configuration may do anything. It is
+     checked first and short-circuits everything below.
+
+  2. An owner has read+write on the node they own and on everything beneath it.
+     Ownership on a folder therefore carries down the subtree, which is what
+     makes "this team's area" expressible with a single row.
+
+  3. Otherwise, access is the strongest grant found on the node itself or on any
+     of its ancestors. 'write' implies 'read'. Grants are additive: there are no
+     deny rules, so an ancestor grant can never be narrowed further down.
+
+Source branches work the same way but only ever grant 'read', because this
+application reads groups out of a source tree and never writes back to one.
+
+Building an expression is itself gated on source permissions: you cannot save an
+expression that references a source group you are not allowed to read, or the
+expression would be a way to launder membership data you have no rights to.
+
+  SECURITY NOTE — raw filter leaves. An expression may contain a hand-written
+  LDAP filter ({"type": "raw"}), which is not tied to any one group DN and so
+  cannot be checked against the source grants above. A principal who may write
+  any expression can therefore use a raw leaf to select entries outside the
+  source subtrees they were granted. Raw leaves are accepted here because the
+  existing UI offers them, but a deployment that relies on source permissions
+  for confidentiality should restrict who may write them. See
+  referenced_source_dns() and validate_expression_sources().
+"""
+
+import json
+import sqlite3
+from dataclasses import dataclass, field
+
+import config
+import db
+import set_expr
+
+READ = "read"
+WRITE = "write"
+
+_RANK = {None: 0, READ: 1, WRITE: 2}
+
+FOLDER = "folder"
+EXPRESSION = "expression"
+
+SOURCE = "source"
+OUTPUT = "output"
+
+
+class StoreError(Exception):
+    """Base class for everything this module raises."""
+
+
+class NotFound(StoreError):
+    pass
+
+
+class Conflict(StoreError):
+    """A uniqueness or invariant violation, including the schema's triggers."""
+
+
+class PermissionDenied(StoreError):
+    pass
+
+
+def _norm(value):
+    return config.normalize_identifier(value)
+
+
+def dn_within(dn, ancestor):
+    """
+    True if `dn` is `ancestor` or sits underneath it.
+
+    Both are compared in normalised form. Note this is a string-suffix test on
+    a folded DN, not schema-aware DN comparison — see normalize_identifier.
+    """
+    if dn is None or ancestor is None:
+        return False
+    d, a = _norm(dn), _norm(ancestor)
+    return d == a or d.endswith("," + a)
+
+
+# ---------------------------------------------------------------------------
+# Principals
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Principal:
+    """
+    Who is acting, and which groups they belong to.
+
+    Group membership is resolved by the caller — it comes from the directory,
+    not from this database — and is passed in whole so that authorisation is a
+    pure function of the request rather than something that re-queries LDAP
+    part-way through a transaction.
+    """
+    dn: str
+    group_dns: frozenset = field(default_factory=frozenset)
+
+    @classmethod
+    def create(cls, dn, group_dns=()):
+        return cls(dn=dn, group_dns=frozenset(group_dns))
+
+    @property
+    def group_keys(self):
+        return frozenset(_norm(g) for g in self.group_dns if g)
+
+    @property
+    def identity_keys(self):
+        """Everything this principal answers to: their own DN and their groups.
+
+        Ownership is checked against this set because an owner may be recorded
+        as either a person or a group."""
+        return self.group_keys | {_norm(self.dn)}
+
+    @property
+    def is_admin(self):
+        return config.current().admin_group_key in self.group_keys
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+def _row(conn, sql, args=()):
+    cur = conn.execute(sql, args)
+    return cur.fetchone()
+
+
+def _rows(conn, sql, args=()):
+    return conn.execute(sql, args).fetchall()
+
+
+def _placeholders(values):
+    return ",".join("?" for _ in values)
+
+
+# SQLite reports a uniqueness failure by naming the columns or the index. Those
+# messages are accurate but leak schema detail into API responses, so the ones a
+# user can actually trigger are given a sentence instead.
+_FRIENDLY_CONFLICTS = (
+    ("expression_node.branch_id, expression_node.name",
+     "A node with that name already exists at the top of this branch"),
+    ("idx_node_root_name",
+     "A node with that name already exists at the top of this branch"),
+    ("expression_node.parent_id, expression_node.name",
+     "A node with that name already exists in that folder"),
+    ("idx_node_sibling_name",
+     "A node with that name already exists in that folder"),
+    ("directory_branch.server_id, directory_branch.base_dn",
+     "That base DN is already registered on this server"),
+    ("ldap_server.name", "A server with that name is already registered"),
+    ("idx_perm_node_unique", "That group already has that access on this node"),
+    ("idx_perm_source_unique", "That group already has read access to that source scope"),
+)
+
+
+def _guard_integrity(fn):
+    """Turn SQLite integrity failures — including RAISE(ABORT) from the schema's
+    triggers — into this module's Conflict, so callers handle one exception
+    type rather than reaching into sqlite3."""
+    try:
+        return fn()
+    except sqlite3.IntegrityError as e:
+        raw = str(e)
+        for needle, message in _FRIENDLY_CONFLICTS:
+            if needle in raw:
+                raise Conflict(message) from e
+        raise Conflict(raw) from e
+
+
+def _path_ids(path):
+    """['/1/4/9/'] -> [1, 4, 9]: the node's ancestors, then itself."""
+    return [int(part) for part in path.strip("/").split("/") if part]
+
+
+# ---------------------------------------------------------------------------
+# Servers
+# ---------------------------------------------------------------------------
+
+def add_server(conn, principal, name, uri, bind_dn=None, bind_password_env=None, start_tls=False):
+    """Register a directory. Administrative: only the admin group may do this."""
+    _require_admin(principal, "register an LDAP server")
+    cur = _guard_integrity(lambda: conn.execute(
+        """INSERT INTO ldap_server (name, uri, bind_dn, bind_password_env, start_tls)
+           VALUES (?, ?, ?, ?, ?)""",
+        (name, uri, bind_dn, bind_password_env, 1 if start_tls else 0),
+    ))
+    return cur.lastrowid
+
+
+def get_server(conn, server_id):
+    row = _row(conn, "SELECT * FROM ldap_server WHERE id = ?", (server_id,))
+    if row is None:
+        raise NotFound(f"No such server: {server_id}")
+    return row
+
+
+def list_servers(conn):
+    return _rows(conn, "SELECT * FROM ldap_server ORDER BY name")
+
+
+def delete_server(conn, principal, server_id):
+    _require_admin(principal, "delete an LDAP server")
+    get_server(conn, server_id)
+    _guard_integrity(lambda: conn.execute("DELETE FROM ldap_server WHERE id = ?", (server_id,)))
+
+
+# ---------------------------------------------------------------------------
+# Branches
+# ---------------------------------------------------------------------------
+
+def add_branch(conn, principal, server_id, base_dn, role, label, mirror_of_id=None):
+    """
+    Register a top branch on a server.
+
+    role='source'  a tree of groups expressions may be built from.
+    role='output'  a tree published groups are written into. Pass mirror_of_id
+                   to make it a mirror of an existing primary output branch;
+                   omit it for a primary.
+    """
+    _require_admin(principal, "register a directory branch")
+    if role not in (SOURCE, OUTPUT):
+        raise Conflict(f"role must be '{SOURCE}' or '{OUTPUT}', not {role!r}")
+    if mirror_of_id is not None and role != OUTPUT:
+        raise Conflict("only an output branch can be a mirror")
+    get_server(conn, server_id)
+
+    cur = _guard_integrity(lambda: conn.execute(
+        """INSERT INTO directory_branch (server_id, base_dn, base_dn_key, role, label, mirror_of_id)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (server_id, base_dn, _norm(base_dn), role, label, mirror_of_id),
+    ))
+    return cur.lastrowid
+
+
+def get_branch(conn, branch_id):
+    row = _row(conn, "SELECT * FROM directory_branch WHERE id = ?", (branch_id,))
+    if row is None:
+        raise NotFound(f"No such branch: {branch_id}")
+    return row
+
+
+def list_branches(conn, role=None):
+    if role is None:
+        return _rows(conn, "SELECT * FROM directory_branch ORDER BY role, label")
+    return _rows(conn, "SELECT * FROM directory_branch WHERE role = ? ORDER BY label", (role,))
+
+
+def list_primary_output_branches(conn):
+    return _rows(
+        conn,
+        "SELECT * FROM directory_branch WHERE role = ? AND mirror_of_id IS NULL ORDER BY label",
+        (OUTPUT,),
+    )
+
+
+def mirrors_of(conn, branch_id):
+    return _rows(
+        conn, "SELECT * FROM directory_branch WHERE mirror_of_id = ? ORDER BY label", (branch_id,)
+    )
+
+
+def publication_targets(conn, branch_id):
+    """
+    Every branch a primary's groups must be written to: the primary itself
+    followed by its mirrors. Publishing code should walk exactly this list, so
+    that adding a mirror needs no change anywhere else.
+    """
+    branch = get_branch(conn, branch_id)
+    if branch["role"] != OUTPUT:
+        raise Conflict("only an output branch has publication targets")
+    if branch["mirror_of_id"] is not None:
+        # Asking a mirror where to publish means the primary and all its peers.
+        branch = get_branch(conn, branch["mirror_of_id"])
+    return [branch] + list(mirrors_of(conn, branch["id"]))
+
+
+def delete_branch(conn, principal, branch_id):
+    _require_admin(principal, "delete a directory branch")
+    get_branch(conn, branch_id)
+    # ON DELETE RESTRICT on mirror_of_id turns "still has mirrors" into a Conflict.
+    _guard_integrity(lambda: conn.execute("DELETE FROM directory_branch WHERE id = ?", (branch_id,)))
+
+
+def source_branch_for_dn(conn, dn):
+    """
+    The source branch whose base DN contains `dn`, or None.
+
+    If nested source branches both contain the DN the most specific one wins,
+    so a narrow branch registered inside a broad one behaves the way the
+    permissions on it read.
+    """
+    best = None
+    for branch in list_branches(conn, SOURCE):
+        if dn_within(dn, branch["base_dn"]):
+            if best is None or len(branch["base_dn_key"]) > len(best["base_dn_key"]):
+                best = branch
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Expression trees
+# ---------------------------------------------------------------------------
+
+def _node_or_none(conn, node_id):
+    return _row(conn, "SELECT * FROM expression_node WHERE id = ?", (node_id,))
+
+
+def get_node(conn, node_id):
+    row = _node_or_none(conn, node_id)
+    if row is None:
+        raise NotFound(f"No such node: {node_id}")
+    return row
+
+
+def _validate_expression_json(expr):
+    """Reject a malformed tree at save time rather than at publish time."""
+    if expr is None:
+        raise Conflict("an expression node needs an expression")
+    try:
+        set_expr.validate_structure(expr)
+    except (set_expr.ExprError, KeyError, TypeError) as e:
+        raise Conflict(f"Not a valid set expression: {e}") from e
+
+
+def validate_expression_sources(conn, principal, expr):
+    """
+    Refuse to save an expression that reads a source group the principal has no
+    read grant for. Without this, write access anywhere in the expression tree
+    would be enough to extract membership from any source branch.
+    """
+    if principal.is_admin:
+        return
+    for dn in set_expr.referenced_group_dns(expr):
+        if not can_read_source_dn(conn, principal, dn):
+            raise PermissionDenied(f"You do not have read access to the source group {dn}")
+
+
+# ---------------------------------------------------------------------------
+# The reference graph
+# ---------------------------------------------------------------------------
+
+def dependencies_closure(conn, node_id):
+    """Everything `node_id` reads, directly or through further references."""
+    rows = _rows(conn, """
+        WITH RECURSIVE reach(id) AS (
+            SELECT depends_on_id FROM expression_dependency WHERE node_id = ?
+            UNION
+            SELECT d.depends_on_id FROM expression_dependency d
+              JOIN reach ON d.node_id = reach.id
+        ) SELECT id FROM reach""", (node_id,))
+    return {r["id"] for r in rows}
+
+
+def dependents_closure(conn, node_id):
+    """
+    Every expression that reads `node_id`, directly or through further
+    references — i.e. everything that would be affected by editing it.
+    """
+    rows = _rows(conn, """
+        WITH RECURSIVE reach(id) AS (
+            SELECT node_id FROM expression_dependency WHERE depends_on_id = ?
+            UNION
+            SELECT d.node_id FROM expression_dependency d
+              JOIN reach ON d.depends_on_id = reach.id
+        ) SELECT id FROM reach""", (node_id,))
+    return {r["id"] for r in rows}
+
+
+def direct_dependents(conn, node_id):
+    return _rows(conn, """
+        SELECT n.* FROM expression_node n
+          JOIN expression_dependency d ON d.node_id = n.id
+         WHERE d.depends_on_id = ? ORDER BY n.name""", (node_id,))
+
+
+def forbidden_reference_targets(conn, node_id):
+    """
+    Which expressions `node_id` must not reference: itself, and anything that
+    already reads it however indirectly.
+
+    This is the whole cycle rule in one set. Referencing X from N adds the edge
+    N -> X, which closes a loop exactly when X can already reach N — that is,
+    when X is one of N's dependants. The API hands this same set to the browser
+    so the picker cannot offer a choice the save would then reject.
+    """
+    return {node_id} | dependents_closure(conn, node_id)
+
+
+def _reference_path(conn, start_id, target_id):
+    """
+    A concrete path start -> ... -> target through the reference graph, for
+    error messages. Breadth-first, so it reports the shortest explanation.
+    """
+    if start_id == target_id:
+        return [start_id]
+    seen = {start_id}
+    queue = [(start_id, [start_id])]
+    while queue:
+        current, path = queue.pop(0)
+        for row in _rows(conn,
+                         "SELECT depends_on_id FROM expression_dependency WHERE node_id = ?",
+                         (current,)):
+            nxt = row["depends_on_id"]
+            if nxt == target_id:
+                return path + [nxt]
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append((nxt, path + [nxt]))
+    return None
+
+
+def _describe_path(conn, ids):
+    names = []
+    for nid in ids:
+        row = _node_or_none(conn, nid)
+        names.append(row["name"] if row else f"#{nid}")
+    return " → ".join(names)
+
+
+def check_no_cycles(conn, node_id, expr):
+    """
+    Refuse an expression that would make the reference graph circular.
+
+    `node_id` is None when creating: a brand-new expression has nothing
+    pointing at it yet, so it cannot close a loop.
+    """
+    refs = set(set_expr.referenced_node_ids(expr))
+    if not refs or node_id is None:
+        return
+    clashing = refs & forbidden_reference_targets(conn, node_id)
+    if not clashing:
+        return
+
+    offender = sorted(clashing)[0]
+    this = _node_or_none(conn, node_id)
+    this_name = this["name"] if this else f"#{node_id}"
+    if offender == node_id:
+        raise Conflict(f"'{this_name}' cannot reference itself")
+
+    back = _reference_path(conn, offender, node_id)
+    trail = _describe_path(conn, back) if back else _describe_path(conn, [offender, node_id])
+    raise Conflict(
+        f"That would be circular: '{this_name}' would reference "
+        f"'{_describe_path(conn, [offender])}', which already leads back to it "
+        f"({trail})."
+    )
+
+
+def validate_expression_references(conn, principal, expr, node_id=None):
+    """
+    Check every referenced expression exists, is an expression rather than a
+    folder, may be read by this principal, and does not close a cycle.
+    """
+    for ref_id in sorted(set(set_expr.referenced_node_ids(expr))):
+        ref = _node_or_none(conn, ref_id)
+        if ref is None:
+            raise Conflict(f"This expression references saved expression #{ref_id}, which no longer exists")
+        if ref["kind"] != EXPRESSION:
+            raise Conflict(f"'{ref['name']}' is a folder, so it has no membership to reference")
+        require_expression_access(conn, principal, ref_id, READ)
+    check_no_cycles(conn, node_id, expr)
+
+
+def _sync_dependencies(conn, node_id, expr):
+    """Rewrite this node's outgoing edges to match its stored expression."""
+    conn.execute("DELETE FROM expression_dependency WHERE node_id = ?", (node_id,))
+    for ref_id in sorted(set(set_expr.referenced_node_ids(expr))):
+        _guard_integrity(lambda r=ref_id: conn.execute(
+            "INSERT INTO expression_dependency (node_id, depends_on_id) VALUES (?, ?)",
+            (node_id, r),
+        ))
+    _assert_acyclic(conn, node_id)
+
+
+def _assert_acyclic(conn, node_id):
+    """
+    Last line of defence: after the edges are written, confirm the node cannot
+    reach itself.
+
+    The checks before the write should already have caught this. This one reads
+    the graph as it now stands, so it also catches a caller that forgot to
+    validate — and, because it runs inside the transaction, raising here rolls
+    the whole edit back rather than leaving a cycle behind.
+    """
+    if node_id in dependencies_closure(conn, node_id):
+        raise Conflict(
+            "That edit would make the reference graph circular. Nothing has been saved."
+        )
+
+
+def accessible_expression_index(conn, principal):
+    """
+    Every node the principal can see, with its access and its path, resolved in
+    two queries rather than two per node.
+
+    expression_access() is the readable way to ask about one node, but a picker
+    over thousands of saved expressions would issue thousands of pairs of
+    queries. This pulls the nodes and the principal's grants once each and does
+    the same walk in Python, so listing stays flat in the number of round trips.
+
+    Returns {node_id: {"row", "access", "path_names", "branch_id"}} for nodes
+    with any access at all.
+    """
+    rows = _rows(conn, "SELECT * FROM expression_node ORDER BY path")
+    by_id = {r["id"]: r for r in rows}
+    name_of = {r["id"]: r["name"] for r in rows}
+
+    admin = principal.is_admin
+    identity = principal.identity_keys
+    group_keys = principal.group_keys
+
+    grants = {}
+    if group_keys and not admin:
+        for r in _rows(conn,
+                       f"""SELECT expression_node_id AS nid, access FROM permission
+                            WHERE expression_node_id IS NOT NULL
+                              AND group_key IN ({_placeholders(group_keys)})""",
+                       list(group_keys)):
+            if _RANK[r["access"]] > _RANK[grants.get(r["nid"])]:
+                grants[r["nid"]] = r["access"]
+
+    out = {}
+    for node_id, row in by_id.items():
+        chain = _path_ids(row["path"]) or [node_id]
+        if admin:
+            access = WRITE
+        else:
+            access = None
+            for ancestor in chain:
+                anc = by_id.get(ancestor)
+                if anc is not None and anc["owner_key"] in identity:
+                    access = WRITE
+                    break
+                granted = grants.get(ancestor)
+                if granted and _RANK[granted] > _RANK[access]:
+                    access = granted
+        if access is None:
+            continue
+        out[node_id] = {
+            "row": row,
+            "access": access,
+            "branch_id": row["branch_id"],
+            "path_names": [name_of[i] for i in chain if i in name_of],
+        }
+    return out
+
+
+def referenceable_nodes(conn, principal, for_node_id=None, branch_id=None):
+    """
+    The saved expressions this principal may reference from `for_node_id`:
+    readable, an expression rather than a folder, and not cycle-forming.
+    """
+    forbidden = forbidden_reference_targets(conn, for_node_id) if for_node_id is not None else set()
+    index = accessible_expression_index(conn, principal)
+    rows = [e["row"] for e in index.values()
+            if e["row"]["kind"] == EXPRESSION
+            and e["row"]["id"] not in forbidden
+            and (branch_id is None or e["row"]["branch_id"] == branch_id)]
+    return sorted(rows, key=lambda r: r["name"].lower())
+
+
+def resolver_for(conn, principal):
+    """
+    A resolve_ref callback for set_expr, gated on read access.
+
+    Membership flows through a reference, so resolving one has to be an
+    authorised read in its own right — otherwise referencing an expression
+    would be a way to read it without permission.
+    """
+    def resolve(node_id):
+        node = _node_or_none(conn, node_id)
+        if node is None:
+            raise set_expr.ExprError(f"Referenced expression #{node_id} no longer exists")
+        if node["kind"] != EXPRESSION:
+            raise set_expr.ExprError(f"'{node['name']}' is a folder and has no membership")
+        require_expression_access(conn, principal, node_id, READ)
+        return json.loads(node["expr_json"])
+    return resolve
+
+
+def _parent_path(conn, branch_id, parent_id):
+    if parent_id is None:
+        return "/"
+    parent = get_node(conn, parent_id)
+    if parent["kind"] != FOLDER:
+        raise Conflict("only a folder can contain other nodes")
+    if parent["branch_id"] != branch_id:
+        raise Conflict("parent belongs to a different branch")
+    return parent["path"]
+
+
+def _create_node(conn, principal, branch_id, parent_id, name, kind, owner_dn, expr, description):
+    db.begin_immediate(conn)
+    branch = get_branch(conn, branch_id)
+    if branch["role"] != OUTPUT or branch["mirror_of_id"] is not None:
+        raise Conflict("expressions can only be saved in a primary output branch")
+
+    # Creating inside a folder needs write on that folder; creating at the root
+    # of a branch is a branch-level act, so it needs the admin group.
+    if parent_id is None:
+        _require_admin(principal, "create a node at the root of an output branch")
+    else:
+        require_expression_access(conn, principal, parent_id, WRITE)
+
+    if kind == EXPRESSION:
+        _validate_expression_json(expr)
+        validate_expression_sources(conn, principal, expr)
+        # node_id is None: nothing references a node that does not exist yet,
+        # so the only check needed here is that the targets are legitimate.
+        validate_expression_references(conn, principal, expr, node_id=None)
+    elif kind == FOLDER:
+        if expr is not None:
+            raise Conflict("a folder cannot have an expression")
+    else:
+        raise Conflict(f"kind must be '{FOLDER}' or '{EXPRESSION}', not {kind!r}")
+
+    owner = owner_dn or principal.dn
+    expr_json = json.dumps(expr) if expr is not None else None
+
+    _parent_path(conn, branch_id, parent_id)  # validates placement before insert
+
+    cur = _guard_integrity(lambda: conn.execute(
+        """INSERT INTO expression_node
+               (branch_id, parent_id, name, kind, owner_dn, owner_key, expr_json, description)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (branch_id, parent_id, name, kind, owner, _norm(owner), expr_json, description),
+    ))
+    node_id = cur.lastrowid
+
+    # The path can only be written once the row has an id.
+    path = f"{_parent_path(conn, branch_id, parent_id)}{node_id}/"
+    conn.execute("UPDATE expression_node SET path = ? WHERE id = ?", (path, node_id))
+    if kind == EXPRESSION:
+        _sync_dependencies(conn, node_id, expr)
+    return node_id
+
+
+def create_folder(conn, principal, branch_id, name, parent_id=None, owner_dn=None, description=None):
+    """A folder publishes as an OU and gives the output tree its shape."""
+    return _create_node(conn, principal, branch_id, parent_id, name, FOLDER, owner_dn, None, description)
+
+
+def create_expression(conn, principal, branch_id, name, expr, parent_id=None,
+                      owner_dn=None, description=None):
+    """An expression publishes as a group whose members are the evaluated set."""
+    return _create_node(conn, principal, branch_id, parent_id, name, EXPRESSION, owner_dn, expr, description)
+
+
+def update_expression(conn, principal, node_id, expr=None, name=None, description=None):
+    """Change a saved expression. Needs write on the node."""
+    db.begin_immediate(conn)
+    node = get_node(conn, node_id)
+    require_expression_access(conn, principal, node_id, WRITE)
+
+    sets, args = [], []
+    if expr is not None:
+        if node["kind"] != EXPRESSION:
+            raise Conflict("a folder has no expression to update")
+        _validate_expression_json(expr)
+        validate_expression_sources(conn, principal, expr)
+        # Editing is where a cycle can appear: this node already has dependants,
+        # and a new reference may point at one of them.
+        validate_expression_references(conn, principal, expr, node_id=node_id)
+        sets.append("expr_json = ?")
+        args.append(json.dumps(expr))
+    if name is not None:
+        sets.append("name = ?")
+        args.append(name)
+    if description is not None:
+        sets.append("description = ?")
+        args.append(description)
+    if not sets:
+        return
+
+    sets.append("updated_at = datetime('now')")
+    args.append(node_id)
+    _guard_integrity(lambda: conn.execute(
+        f"UPDATE expression_node SET {', '.join(sets)} WHERE id = ?", args
+    ))
+    if expr is not None:
+        _sync_dependencies(conn, node_id, expr)
+
+
+def set_owner(conn, principal, node_id, owner_dn):
+    """Hand a node to a new owner. Only an owner or an admin may do this —
+    plain write access is not enough, or anyone who could edit a node could
+    also take it."""
+    node = get_node(conn, node_id)
+    if not (principal.is_admin or _owns(conn, principal, node)):
+        raise PermissionDenied("Only the owner or an administrator may change ownership")
+    _guard_integrity(lambda: conn.execute(
+        "UPDATE expression_node SET owner_dn = ?, owner_key = ?, updated_at = datetime('now') WHERE id = ?",
+        (owner_dn, _norm(owner_dn), node_id),
+    ))
+
+
+def move_node(conn, principal, node_id, new_parent_id):
+    """
+    Re-parent a node, taking its subtree with it.
+
+    Needs write at both ends: on the node being moved and on the destination
+    folder, since a move is a removal from one place and an addition to another.
+    """
+    db.begin_immediate(conn)
+    node = get_node(conn, node_id)
+    require_expression_access(conn, principal, node_id, WRITE)
+
+    if new_parent_id is None:
+        _require_admin(principal, "move a node to the root of an output branch")
+        new_parent_path = "/"
+    else:
+        parent = get_node(conn, new_parent_id)
+        require_expression_access(conn, principal, new_parent_id, WRITE)
+        if parent["branch_id"] != node["branch_id"]:
+            raise Conflict("a node cannot move between branches")
+        if parent["kind"] != FOLDER:
+            raise Conflict("only a folder can contain other nodes")
+        # Moving a folder inside itself would detach the subtree from the tree.
+        if parent["path"].startswith(node["path"]):
+            raise Conflict("a node cannot move into its own subtree")
+        new_parent_path = parent["path"]
+
+    old_path = node["path"]
+    new_path = f"{new_parent_path}{node_id}/"
+
+    _guard_integrity(lambda: conn.execute(
+        "UPDATE expression_node SET parent_id = ?, path = ?, updated_at = datetime('now') WHERE id = ?",
+        (new_parent_id, new_path, node_id),
+    ))
+    # Rewrite the subtree's paths by swapping the old prefix for the new one.
+    conn.execute(
+        """UPDATE expression_node
+              SET path = ? || substr(path, ?)
+            WHERE path LIKE ? AND id <> ?""",
+        (new_path, len(old_path) + 1, old_path + "%", node_id),
+    )
+
+
+def delete_node(conn, principal, node_id):
+    """
+    Delete a node and, by cascade, everything under it.
+
+    Refused while anything still references it, or references something inside
+    it — a dangling reference would turn a saved expression into a broken one
+    without its owner ever touching it. The schema would refuse this anyway via
+    ON DELETE RESTRICT, but checking here lets us name the dependants.
+    """
+    db.begin_immediate(conn)
+    node = get_node(conn, node_id)
+    require_expression_access(conn, principal, node_id, WRITE)
+
+    doomed = [r["id"] for r in subtree(conn, node_id)]
+    blockers = []
+    for victim in doomed:
+        for dep in direct_dependents(conn, victim):
+            if dep["id"] not in doomed:
+                blockers.append(dep["name"])
+    if blockers:
+        unique = sorted(set(blockers))
+        names = ", ".join(f"'{n}'" for n in unique)
+        verb = "references" if len(unique) == 1 else "reference"
+        target = "it" if node["kind"] == EXPRESSION else "something inside it"
+        raise Conflict(
+            f"'{node['name']}' cannot be deleted while {names} still {verb} {target}"
+        )
+
+    # Drop the edges that start inside the doomed subtree. They are all internal
+    # — the check above proved nothing outside points in — but ON DELETE
+    # RESTRICT cannot see that the dependant is being deleted too, and would
+    # refuse a subtree that only references itself. Clearing them first leaves
+    # RESTRICT in place as a backstop for anything this check might have missed.
+    conn.execute(
+        f"DELETE FROM expression_dependency WHERE node_id IN ({_placeholders(doomed)})",
+        doomed,
+    )
+    _guard_integrity(lambda: conn.execute("DELETE FROM expression_node WHERE id = ?", (node_id,)))
+
+
+def children_of(conn, node_id):
+    return _rows(conn, "SELECT * FROM expression_node WHERE parent_id = ? ORDER BY kind, name", (node_id,))
+
+
+def roots_of_branch(conn, branch_id):
+    return _rows(
+        conn,
+        "SELECT * FROM expression_node WHERE branch_id = ? AND parent_id IS NULL ORDER BY kind, name",
+        (branch_id,),
+    )
+
+
+def node_path_names(conn, node):
+    """['access', 'eng'] — the node's ancestors and itself, by name."""
+    chain = _path_ids(node["path"]) or [node["id"]]
+    rows = _rows(conn, f"SELECT id, name FROM expression_node WHERE id IN ({_placeholders(chain)})", chain)
+    by_id = {r["id"]: r["name"] for r in rows}
+    return [by_id[i] for i in chain if i in by_id]
+
+
+def find_child_folder(conn, branch_id, parent_id, name):
+    """
+    A folder by name among a parent's children, matched case-insensitively.
+
+    Case-insensitive on purpose: the schema would happily hold both 'Access'
+    and 'access' side by side, and a save that quietly created the second one
+    next to the first would be a nasty surprise.
+    """
+    if parent_id is None:
+        rows = _rows(conn,
+                     "SELECT * FROM expression_node WHERE branch_id = ? AND parent_id IS NULL AND kind = ?",
+                     (branch_id, FOLDER))
+    else:
+        rows = _rows(conn, "SELECT * FROM expression_node WHERE parent_id = ? AND kind = ?",
+                     (parent_id, FOLDER))
+    wanted = name.strip().lower()
+    for row in rows:
+        if row["name"].strip().lower() == wanted:
+            return row
+    return None
+
+
+def resolve_folder_path(conn, principal, branch_id, segments, create=False):
+    """
+    Walk a list of folder names from a branch root and return the id of the
+    last one, creating any that are missing when `create` is set.
+
+    No permission logic of its own: each folder that has to be created goes
+    through create_folder, which already requires the administrative group at a
+    branch root and write access anywhere below. A caller who may not create
+    the folder therefore cannot create it by naming it in a path.
+    """
+    get_branch(conn, branch_id)
+    parent_id = None
+    for name in segments:
+        name = (name or "").strip()
+        if not name:
+            continue
+        existing = find_child_folder(conn, branch_id, parent_id, name)
+        if existing is not None:
+            parent_id = existing["id"]
+            continue
+        if not create:
+            raise NotFound(f"No folder named '{name}' in that location")
+        parent_id = create_folder(conn, principal, branch_id, name, parent_id=parent_id)
+    return parent_id
+
+
+def writable_folders(conn, principal, branch_id):
+    """Folders in a branch this principal may create inside."""
+    rows = _rows(
+        conn,
+        "SELECT * FROM expression_node WHERE branch_id = ? AND kind = ? ORDER BY path",
+        (branch_id, FOLDER),
+    )
+    return [r for r in rows
+            if _RANK[expression_access(conn, principal, r["id"])] >= _RANK[WRITE]]
+
+
+def subtree(conn, node_id):
+    """The node and everything beneath it, in path order."""
+    node = get_node(conn, node_id)
+    return _rows(
+        conn, "SELECT * FROM expression_node WHERE path LIKE ? ORDER BY path", (node["path"] + "%",)
+    )
+
+
+def node_expression(conn, principal, node_id):
+    """The stored expression tree, decoded. Needs read on the node."""
+    node = get_node(conn, node_id)
+    require_expression_access(conn, principal, node_id, READ)
+    if node["kind"] != EXPRESSION:
+        return None
+    return json.loads(node["expr_json"])
+
+
+def visible_tree(conn, principal, branch_id):
+    """
+    The branch's expression tree as nested dicts, pruned to what the principal
+    may read.
+
+    A folder is kept when the principal can read it *or* anything inside it —
+    otherwise a readable expression buried under an unreadable folder would be
+    unreachable, and grants made directly on a deep node would appear to do
+    nothing.
+    """
+    get_branch(conn, branch_id)
+    rows = _rows(conn, "SELECT * FROM expression_node WHERE branch_id = ? ORDER BY path", (branch_id,))
+    by_id = {r["id"]: r for r in rows}
+
+    def render(row):
+        access = expression_access(conn, principal, row["id"])
+        kids = [render(by_id[c["id"]]) for c in children_of(conn, row["id"])]
+        kids = [k for k in kids if k is not None]
+        if access is None and not kids:
+            return None
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "kind": row["kind"],
+            "owner_dn": row["owner_dn"],
+            "description": row["description"],
+            "access": access,
+            "expression": json.loads(row["expr_json"]) if (access and row["expr_json"]) else None,
+            "children": kids,
+        }
+
+    out = [render(r) for r in rows if r["parent_id"] is None]
+    return [n for n in out if n is not None]
+
+
+# ---------------------------------------------------------------------------
+# Permissions
+# ---------------------------------------------------------------------------
+
+def grant_source_read(conn, principal, group_dn, source_branch_id, scope_dn=None, granted_by=None):
+    """Let members of `group_dn` read source groups in a branch, or in a
+    subtree of it when scope_dn is given."""
+    _require_admin(principal, "grant source permissions")
+    branch = get_branch(conn, source_branch_id)
+    if branch["role"] != SOURCE:
+        raise Conflict("source permissions apply to source branches only")
+    if scope_dn is not None and not dn_within(scope_dn, branch["base_dn"]):
+        raise Conflict("the scope DN is not inside that source branch")
+
+    cur = _guard_integrity(lambda: conn.execute(
+        """INSERT INTO permission
+               (group_dn, group_key, access, source_branch_id, source_scope_dn, source_scope_key, granted_by)
+           VALUES (?, ?, 'read', ?, ?, ?, ?)""",
+        (group_dn, _norm(group_dn), source_branch_id, scope_dn, _norm(scope_dn),
+         granted_by or principal.dn),
+    ))
+    return cur.lastrowid
+
+
+def grant_expression_access(conn, principal, group_dn, node_id, access, granted_by=None):
+    """
+    Let members of `group_dn` read (or write) a node and its descendants.
+
+    Granting requires write on the node, so a team lead can delegate within
+    their own area without needing the admin group.
+    """
+    if access not in (READ, WRITE):
+        raise Conflict(f"access must be '{READ}' or '{WRITE}', not {access!r}")
+    # Also check-then-write: the write access being relied on here could
+    # otherwise be revoked between the check and the insert.
+    db.begin_immediate(conn)
+    get_node(conn, node_id)
+    require_expression_access(conn, principal, node_id, WRITE)
+
+    cur = _guard_integrity(lambda: conn.execute(
+        """INSERT INTO permission (group_dn, group_key, access, expression_node_id, granted_by)
+           VALUES (?, ?, ?, ?, ?)""",
+        (group_dn, _norm(group_dn), access, node_id, granted_by or principal.dn),
+    ))
+    return cur.lastrowid
+
+
+def revoke_permission(conn, principal, permission_id):
+    db.begin_immediate(conn)
+    row = _row(conn, "SELECT * FROM permission WHERE id = ?", (permission_id,))
+    if row is None:
+        raise NotFound(f"No such permission: {permission_id}")
+    if row["expression_node_id"] is not None:
+        require_expression_access(conn, principal, row["expression_node_id"], WRITE)
+    else:
+        _require_admin(principal, "revoke source permissions")
+    conn.execute("DELETE FROM permission WHERE id = ?", (permission_id,))
+
+
+def list_permissions(conn, node_id=None, source_branch_id=None, group_dn=None):
+    clauses, args = [], []
+    if node_id is not None:
+        clauses.append("expression_node_id = ?")
+        args.append(node_id)
+    if source_branch_id is not None:
+        clauses.append("source_branch_id = ?")
+        args.append(source_branch_id)
+    if group_dn is not None:
+        clauses.append("group_key = ?")
+        args.append(_norm(group_dn))
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return _rows(conn, f"SELECT * FROM permission {where} ORDER BY id", args)
+
+
+# ---------------------------------------------------------------------------
+# Access decisions
+# ---------------------------------------------------------------------------
+
+def _require_admin(principal, action):
+    if not principal.is_admin:
+        raise PermissionDenied(
+            f"Only members of {config.current().admin_group} may {action}"
+        )
+
+
+def _owns(conn, principal, node):
+    """True if the principal owns this node or any folder above it."""
+    keys = principal.identity_keys
+    chain = _path_ids(node["path"]) or [node["id"]]
+    rows = _rows(
+        conn,
+        f"SELECT owner_key FROM expression_node WHERE id IN ({_placeholders(chain)})",
+        chain,
+    )
+    return any(r["owner_key"] in keys for r in rows)
+
+
+def expression_access(conn, principal, node_id):
+    """The principal's effective access on a node: None, 'read' or 'write'."""
+    if principal.is_admin:
+        return WRITE
+
+    node = get_node(conn, node_id)
+    if _owns(conn, principal, node):
+        return WRITE
+
+    group_keys = principal.group_keys
+    if not group_keys:
+        return None
+
+    chain = _path_ids(node["path"]) or [node_id]
+    rows = _rows(
+        conn,
+        f"""SELECT access FROM permission
+             WHERE expression_node_id IN ({_placeholders(chain)})
+               AND group_key IN ({_placeholders(group_keys)})""",
+        list(chain) + list(group_keys),
+    )
+    best = None
+    for r in rows:
+        if _RANK[r["access"]] > _RANK[best]:
+            best = r["access"]
+    return best
+
+
+def require_expression_access(conn, principal, node_id, needed):
+    have = expression_access(conn, principal, node_id)
+    if _RANK[have] < _RANK[needed]:
+        raise PermissionDenied(f"{needed} access required on node {node_id}")
+    return have
+
+
+def source_access(conn, principal, source_branch_id, dn=None):
+    """
+    Whether the principal may read a source branch, or a particular DN in it.
+
+    With dn=None this answers "may they read *any* of this branch", which is
+    what a branch listing needs; with a dn it answers the narrower question.
+    """
+    if principal.is_admin:
+        return READ
+
+    group_keys = principal.group_keys
+    if not group_keys:
+        return None
+
+    rows = _rows(
+        conn,
+        f"""SELECT source_scope_dn FROM permission
+             WHERE source_branch_id = ?
+               AND group_key IN ({_placeholders(group_keys)})""",
+        [source_branch_id] + list(group_keys),
+    )
+    for r in rows:
+        scope = r["source_scope_dn"]
+        if scope is None or dn is None or dn_within(dn, scope):
+            return READ
+    return None
+
+
+def can_read_source_dn(conn, principal, dn):
+    """Whether the principal may read a source group, found by its DN."""
+    if principal.is_admin:
+        return True
+    branch = source_branch_for_dn(conn, dn)
+    if branch is None:
+        # A DN outside every registered source branch is not something the
+        # permission model can vouch for, so it is refused rather than allowed.
+        return False
+    return source_access(conn, principal, branch["id"], dn) == READ
+
+
+def readable_source_branches(conn, principal):
+    return [b for b in list_branches(conn, SOURCE) if source_access(conn, principal, b["id"])]

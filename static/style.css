@@ -14,6 +14,13 @@
 
 * { box-sizing: border-box; }
 
+/* The `hidden` attribute must beat any class that sets `display`.
+   The user agent's own [hidden]{display:none} is a single attribute selector,
+   so it loses on specificity to any class rule setting display — meaning every
+   flex or grid component silently ignores the attribute and stays on screen.
+   This codebase hit that twice before this rule existed. */
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   background: var(--bg);
@@ -57,6 +64,183 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
 }
 .brand-mark { color: var(--union); }
 
+.topbar-right { display: flex; align-items: center; gap: 10px; }
+
+/* Current user, with memberships on hover */
+.user-chip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-bg-raised);
+  /* Tappable as well as hoverable, so it should look it. */
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.user-chip:hover, .user-chip:focus-visible { border-color: var(--union); outline: none; }
+.user-chip.is-open { border-color: var(--union); }
+/* The panel's own contents are not the trigger. */
+.user-popover { cursor: default; }
+.user-dot {
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: var(--union);
+  flex: none;
+}
+.user-uid { font-family: var(--mono); font-size: 11px; }
+.user-chip-anon .user-uid { color: var(--muted); }
+
+.user-tag {
+  font-family: var(--mono);
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--intersect);
+  border: 1px solid color-mix(in srgb, var(--intersect) 45%, var(--border));
+  border-radius: 999px;
+  padding: 1px 6px;
+}
+
+.user-popover {
+  display: none;
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 20;
+  min-width: 240px;
+  max-width: 340px;
+  padding: 12px;
+  background: var(--panel-bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  cursor: default;
+}
+/* Three ways in, because no single one covers every input: hover for a mouse,
+   focus-within for a keyboard, and the .is-open class that app.js toggles for
+   a touch screen, which has neither. */
+.user-chip:hover .user-popover,
+.user-chip:focus-within .user-popover,
+.user-chip.is-open .user-popover { display: block; }
+
+.user-popover-dn {
+  margin: 0 0 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text);
+  word-break: break-all;
+}
+.user-popover-label {
+  margin: 0;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+.user-popover-label code { font-family: var(--mono); text-transform: none; letter-spacing: 0; }
+.user-popover .user-popover-dn + .user-popover-label { padding-top: 8px; border-top: 1px solid var(--border); }
+
+.user-group-list { list-style: none; margin: 8px 0 0; padding: 0; }
+.user-group-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12px;
+}
+.user-group-list li + li { border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+.user-group-list .ug-name { font-weight: 500; }
+
+.user-popover-provider {
+  margin: 0 0 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.logout-form { margin: 0; }
+
+/* Impersonation */
+.impersonate-control { position: relative; }
+.impersonate-panel {
+  /* Hidden by default and revealed by the rule below, the same way
+     .user-popover works — hover and focus are CSS states, so this is a CSS
+     concern rather than something to toggle from script. */
+  display: none;
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 20;
+  width: 280px;
+  /* Never wider than the window, however narrow it gets. */
+  max-width: calc(100vw - 24px);
+  padding: 12px;
+  background: var(--panel-bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  flex-direction: column;
+  gap: 8px;
+}
+.impersonate-control:hover .impersonate-panel,
+.impersonate-control:focus-within .impersonate-panel,
+.impersonate-control.is-open .impersonate-panel { display: flex; }
+
+/* Bridge the gap between trigger and panel. Without it the pointer passes over
+   dead space on the way down, :hover goes false, and the panel disappears
+   before it can be reached — which matters here because it holds a select and
+   a button rather than just text. */
+.impersonate-panel::before,
+.user-popover::before {
+  content: "";
+  position: absolute;
+  top: -8px;
+  left: 0;
+  right: 0;
+  height: 8px;
+}
+.impersonate-label { margin: 0; font-size: 11px; line-height: 1.5; color: var(--muted); }
+.impersonate-panel select {
+  width: 100%;
+  padding: 7px 9px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 12px;
+}
+.impersonate-error {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--minus);
+}
+
+.impersonation-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 24px;
+  font-size: 12.5px;
+  color: var(--bg);
+  background: var(--intersect);
+  border-bottom: 1px solid color-mix(in srgb, var(--intersect) 60%, #000);
+}
+.impersonation-bar strong { font-weight: 600; }
+.impersonation-mark { font-size: 15px; line-height: 1; }
+.impersonation-bar .btn {
+  margin-left: auto;
+  background: rgba(0, 0, 0, 0.18);
+  border-color: rgba(0, 0, 0, 0.35);
+  color: var(--bg);
+  font-weight: 600;
+}
+.impersonation-bar .btn:hover:not(:disabled) { background: rgba(0, 0, 0, 0.3); border-color: var(--bg); }
+
 .mode-pill {
   font-family: var(--mono);
   font-size: 11px;
@@ -81,6 +265,118 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
   overflow-y: auto;
 }
 
+/* Leaf picker */
+.panel-picker { display: flex; flex-direction: column; }
+.picker { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+
+#picker-search {
+  width: 100%;
+  padding: 9px 11px;
+  background: var(--panel-bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+}
+#picker-search:focus { outline: none; border-color: var(--union); }
+#picker-search::-webkit-search-cancel-button { filter: invert(0.6); }
+
+.picker-facets {
+  display: inline-flex;
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  align-self: flex-start;
+}
+.facet-btn {
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border: none;
+  background: var(--panel-bg-raised);
+  color: var(--muted);
+  cursor: pointer;
+}
+.facet-btn + .facet-btn { border-left: 1px solid var(--border); }
+.facet-btn.active { background: var(--union); color: var(--bg); }
+.facet-btn:hover:not(.active) { color: var(--text); }
+
+.picker-results {
+  flex: 1;
+  min-height: 120px;
+  overflow-y: auto;
+  margin: 0 -4px;
+  padding: 0 4px;
+}
+.picker-section {
+  margin: 12px 0 6px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.picker-section:first-child { margin-top: 0; }
+
+.picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.picker-row:hover { background: var(--panel-bg-raised); }
+.picker-row.is-active { background: var(--panel-bg-raised); border-color: var(--union); }
+.picker-row.just-added { border-color: var(--union); background: color-mix(in srgb, var(--union) 18%, transparent); }
+
+.picker-row .row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.picker-row .row-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The breadcrumb is what a filtered tree would have given us with indentation. */
+.picker-row .row-path {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.picker-row .row-meta { font-family: var(--mono); font-size: 10.5px; color: var(--muted); flex: none; }
+.picker-row-expression .row-meta { color: var(--intersect); }
+.picker-row .edit-btn {
+  background: none; border: none; color: var(--muted); cursor: pointer;
+  font-family: var(--mono); font-size: 10px; padding: 2px 4px; flex: none;
+}
+.picker-row .edit-btn:hover { color: var(--intersect); text-decoration: underline; }
+
+.browse-tree { display: flex; flex-direction: column; }
+.tree-node {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.tree-node:hover { background: var(--panel-bg-raised); }
+.tree-node:focus-visible { outline: 1px solid var(--union); outline-offset: -1px; }
+.tree-twisty { font-size: 10px; color: var(--muted); width: 10px; flex: none; }
+.tree-name { font-weight: 500; }
+.tree-loading { font-size: 12px; padding: 5px 10px; margin: 0; }
+
+.picker-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
 /* Group list */
 .group-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 20px; }
 
@@ -100,22 +396,155 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
 .group-item .g-name { font-weight: 500; }
 .group-item .g-count { font-family: var(--mono); font-size: 11px; color: var(--muted); }
 
-.raw-leaf-form {
+.saved-expr-section {
   border-top: 1px solid var(--border);
   padding-top: 16px;
 }
-.raw-leaf-form input {
-  width: 100%;
-  margin: 8px 0;
+.saved-expr-section .hint { display: block; margin: 0 0 10px; line-height: 1.5; }
+
+.ref-item { border-style: dashed; }
+.ref-item:hover { border-color: var(--intersect); }
+.ref-item .edit-btn {
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.ref-item .edit-btn:hover { color: var(--intersect); text-decoration: underline; }
+
+/* Save bar */
+.save-bar {
+  margin-top: 14px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+.save-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.save-row input[type=text] {
+  flex: 1 1 180px;
+  min-width: 140px;
   padding: 7px 9px;
   background: var(--panel-bg-raised);
   border: 1px solid var(--border);
   border-radius: 6px;
   color: var(--text);
-  font-family: var(--mono);
-  font-size: 12px;
+  font-family: var(--sans);
+  font-size: 12.5px;
 }
-.raw-leaf-form input:focus { outline: none; border-color: var(--union); }
+.save-row input[type=text]:focus { outline: none; border-color: var(--union); }
+/* Save location */
+.save-location { position: relative; }
+#save-location-btn { display: flex; align-items: center; gap: 7px; max-width: 260px; }
+#save-location-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.save-location-caret { color: var(--muted); font-size: 9px; flex: none; }
+
+.save-location-panel {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 20;
+  width: 320px;
+  max-width: calc(100vw - 24px);
+  padding: 10px;
+  background: var(--panel-bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+#save-location-input {
+  width: 100%;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 12.5px;
+}
+#save-location-input:focus { outline: none; border-color: var(--union); }
+
+.save-location-results { max-height: 220px; overflow-y: auto; }
+.save-location-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12.5px;
+}
+.save-location-row:hover { background: var(--panel-bg); border-color: var(--border); }
+.save-location-row .row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.save-location-row .row-note {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--union);
+  flex: none;
+}
+.save-location-create { border-color: color-mix(in srgb, var(--union) 45%, var(--border)); }
+.save-location-create .row-name { color: var(--union); }
+
+.editing-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--intersect);
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--intersect) 45%, var(--border));
+  border-radius: 999px;
+  padding: 3px 8px;
+  cursor: pointer;
+  max-width: 200px;
+}
+#editing-badge-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.editing-badge-x { font-size: 11px; line-height: 1; opacity: 0.7; }
+.editing-badge:hover {
+  color: var(--minus);
+  border-color: color-mix(in srgb, var(--minus) 55%, var(--border));
+  background: color-mix(in srgb, var(--minus) 10%, transparent);
+}
+.editing-badge:hover .editing-badge-x { opacity: 1; }
+
+.discard-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 9px 11px;
+  font-size: 12px;
+  color: var(--intersect);
+  background: color-mix(in srgb, var(--intersect) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--intersect) 35%, var(--border));
+  border-radius: 6px;
+}
+.discard-confirm span { flex: 1 1 auto; }
+#discard-yes { border-color: color-mix(in srgb, var(--minus) 50%, var(--border)); color: var(--minus); }
+#discard-yes:hover { border-color: var(--minus); }
+
+.save-status {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.save-status-info  { color: var(--muted); background: var(--panel-bg-raised); }
+.save-status-ok    { color: var(--union);
+                     background: color-mix(in srgb, var(--union) 10%, transparent);
+                     border: 1px solid color-mix(in srgb, var(--union) 35%, var(--border)); }
+.save-status-error { color: var(--minus);
+                     background: color-mix(in srgb, var(--minus) 10%, transparent);
+                     border: 1px solid color-mix(in srgb, var(--minus) 35%, var(--border)); }
 
 /* Buttons */
 .btn {
@@ -297,6 +726,8 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
 .node-leaf input[type=checkbox] { accent-color: var(--union); width: 15px; height: 15px; }
 .node-leaf .leaf-label { font-weight: 500; }
 .node-leaf .leaf-type { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+.node-ref { border-style: dashed; }
+.node-ref .leaf-type { color: var(--intersect); }
 .node-leaf .remove-btn {
   margin-left: auto;
   background: none; border: none; color: var(--muted); cursor: pointer; font-size: 14px;
@@ -369,6 +800,89 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
 .member-row:nth-child(odd) { background: var(--panel-bg-raised); }
 .member-row .m-email { color: var(--muted); font-family: var(--mono); font-size: 11px; }
 
+/* Sign-in page */
+.login-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  padding: 24px;
+}
+.login-card {
+  width: 100%;
+  max-width: 400px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 28px;
+}
+.login-brand { font-size: 17px; margin-bottom: 18px; }
+.login-lead { margin: 0 0 18px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.login-help { font-size: 12px; line-height: 1.7; color: var(--muted); }
+.login-help code { font-family: var(--mono); color: var(--text); }
+
+.login-providers { display: flex; flex-direction: column; gap: 8px; }
+.login-btn {
+  width: 100%;
+  padding: 11px 14px;
+  font-size: 13px;
+  text-align: center;
+  text-decoration: none;
+  display: block;
+}
+.login-btn:hover { border-color: var(--union); }
+
+.login-error {
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--minus);
+  background: color-mix(in srgb, var(--minus) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--minus) 35%, var(--border));
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 16px;
+}
+
+.login-mock {
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+}
+.login-mock-warning {
+  margin: 0 0 12px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--intersect);
+  background: color-mix(in srgb, var(--intersect) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--intersect) 35%, var(--border));
+  border-radius: 6px;
+  padding: 9px 11px;
+}
+.login-mock-label {
+  display: block;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.login-mock select {
+  width: 100%;
+  padding: 9px;
+  margin-bottom: 8px;
+  background: var(--panel-bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+}
+
 @media (max-width: 980px) {
   .layout { grid-template-columns: 1fr; }
+  .topbar { flex-wrap: wrap; gap: 10px; }
+  /* Once the top bar wraps, its controls sit at the left of the window, so a
+     right-anchored panel hangs off the left edge. Flip the anchor to match. */
+  .impersonate-panel,
+  .user-popover { right: auto; left: 0; }
 }
