@@ -11,6 +11,7 @@ let overview = null;
 document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("server-form").addEventListener("submit", addServer);
   document.getElementById("source-form").addEventListener("submit", addSourceBranch);
+  document.getElementById("identity-form").addEventListener("submit", addIdentityBranch);
   document.getElementById("output-form").addEventListener("submit", addOutputBranch);
   document.getElementById("preview-btn").addEventListener("click", runPreview);
   loadOverview();
@@ -38,6 +39,7 @@ async function loadOverview() {
     overview = await api("GET", "/api/admin/overview");
     renderServers();
     renderSources();
+    renderIdentities();
     renderOutputs();
     fillServerSelects();
     fillFolderSelect();
@@ -210,6 +212,137 @@ async function revokeSourceGrant(grant) {
     await api("DELETE", `/api/permissions/${grant.id}`);
     status(`Revoked ${grant.group_name}.`, "ok");
     loadOverview();
+  } catch (err) {
+    status(err.message, "error");
+  }
+}
+
+// --- identity branches ------------------------------------------------------
+//
+// Where people are looked up when they sign in. The resolvers above the list
+// are configuration, not data, so they are shown and not editable: how somebody
+// becomes a DN is a deployment decision, and an application that could rewrite
+// the rules about who may sign in to it would be a strange thing.
+
+function renderIdentities() {
+  renderResolvers();
+
+  const list = document.getElementById("identity-list");
+  list.innerHTML = "";
+
+  const fallback = overview.identity_fallback;
+  if (fallback) {
+    list.appendChild(el("p", "admin-empty",
+      "No identity branch is enabled, so sign-in falls back to the directory " +
+      "configured in the environment" +
+      (fallback.base_dn ? ` (${esc(fallback.base_dn)})` : "") +
+      (fallback.mock ? " — the mock directory, in this case." : ".")));
+  }
+
+  overview.identities.forEach(b => {
+    const row = el("div", "admin-row");
+    row.appendChild(el("div", "admin-row-main",
+      `<span class="admin-name">${esc(b.label)}</span>` +
+      `<span class="admin-detail">${esc(b.base_dn)}</span>` +
+      `<span class="admin-detail">on ${esc(b.server_name)}</span>` +
+      `<span class="admin-detail">${esc(b.user_filter)}</span>`));
+
+    const side = el("div", "admin-row-side",
+      b.enabled ? '<span class="admin-tag tag-ok">consulted</span>'
+                : '<span class="admin-tag tag-warn">not consulted</span>');
+    row.appendChild(side);
+
+    const check = el("button", "admin-link", "who does this find?");
+    check.title = "Ask the directory how many people this branch matches";
+    check.addEventListener("click", () => checkIdentityBranch(b));
+    row.appendChild(check);
+
+    const toggle = el("button", "admin-link", b.enabled ? "disable" : "enable");
+    toggle.title = b.enabled
+      ? "Stop consulting this branch, without forgetting it"
+      : "Consult this branch again when somebody signs in";
+    toggle.addEventListener("click", () => setIdentityEnabled(b, !b.enabled));
+    row.appendChild(toggle);
+
+    const remove = el("button", "admin-danger", "remove");
+    remove.addEventListener("click", () => deleteIdentityBranch(b));
+    row.appendChild(remove);
+
+    list.appendChild(row);
+  });
+}
+
+function renderResolvers() {
+  const box = document.getElementById("identity-resolvers");
+  box.innerHTML = "";
+  const specs = overview.identity_resolvers || [];
+  box.appendChild(el("p", "admin-sub",
+    specs.length > 1
+      ? "A provider identity is matched to a directory entry by these, in order"
+      : "A provider identity is matched to a directory entry by"));
+  specs.forEach((spec, i) => {
+    const row = el("div", "admin-grant-row resolver-row",
+      `<span class="resolver-order">${i + 1}</span>` +
+      `<span class="admin-name">${esc(spec.strategy)}</span>` +
+      `<span class="admin-detail">${esc(spec.detail)}</span>`);
+    if (spec.strategy === "misconfigured") row.classList.add("resolver-bad");
+    box.appendChild(row);
+  });
+  box.appendChild(el("p", "hint",
+    "Set in this deployment's configuration, not here."));
+}
+
+async function addIdentityBranch(e) {
+  e.preventDefault();
+  const f = e.target;
+  const values = {
+    server_id: Number(field(f, "server_id").value),
+    label: field(f, "label").value.trim(),
+    base_dn: field(f, "base_dn").value.trim(),
+    user_filter: field(f, "user_filter").value.trim() || null,
+  };
+  try {
+    await api("POST", "/api/admin/identity-branches", values);
+    f.reset();
+    f.closest("details").open = false;
+    status(`Added identity branch “${values.label}”.`, "ok");
+    loadOverview();
+  } catch (err) {
+    status(err.message, "error");
+  }
+}
+
+async function setIdentityEnabled(branch, enabled) {
+  try {
+    await api("PUT", `/api/admin/identity-branches/${branch.id}`, { enabled });
+    status(`${enabled ? "Consulting" : "No longer consulting"} “${branch.label}”.`, "ok");
+    loadOverview();
+  } catch (err) {
+    status(err.message, "error");
+  }
+}
+
+async function deleteIdentityBranch(branch) {
+  if (!confirm(`Stop looking users up in “${branch.label}”?\n\n` +
+               "Anyone who can only be found there will no longer be able to sign in.")) return;
+  try {
+    await api("DELETE", `/api/admin/identity-branches/${branch.id}`);
+    status(`Removed identity branch “${branch.label}”.`, "ok");
+    loadOverview();
+  } catch (err) {
+    status(err.message, "error");
+  }
+}
+
+async function checkIdentityBranch(branch) {
+  try {
+    const res = await api("GET", `/api/admin/identity-branches/${branch.id}/users`);
+    const names = res.users.map(u => u.name || u.dn).slice(0, 5).join(", ");
+    status(res.count
+      ? `“${branch.label}” finds ${res.count} ${res.count === 1 ? "person" : "people"}` +
+        (names ? `: ${names}${res.count > 5 ? ", …" : ""}` : "")
+      : `“${branch.label}” finds nobody — check the base DN and the filter.`,
+      res.count ? "ok" : "error");
   } catch (err) {
     status(err.message, "error");
   }

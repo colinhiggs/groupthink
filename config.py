@@ -5,19 +5,26 @@ Every setting can come from an environment variable or from a JSON config file
 named by SETBUILDER_CONFIG. The environment wins, so a deployment can override
 one key of a shared config file without having to copy the whole thing.
 
-    SETBUILDER_CONFIG        path to a JSON config file (optional)
-    SETBUILDER_ADMIN_GROUP   name/DN of the group that may do everything
-    SETBUILDER_DB            path to the SQLite database
+    SETBUILDER_CONFIG              path to a JSON config file (optional)
+    SETBUILDER_ADMIN_GROUP         name/DN of the group that may do everything
+    SETBUILDER_DB                  path to the SQLite database
+    SETBUILDER_IDENTITY_RESOLVERS  how a provider identity becomes a DN (JSON)
 
 The config file uses the same names without the prefix, lowercased:
 
     {"admin_group": "cn=set-builder-admins,ou=groups,dc=example,dc=com",
-     "database": "/var/lib/setbuilder/setbuilder.db"}
+     "database": "/var/lib/setbuilder/setbuilder.db",
+     "identity_resolvers": [{"strategy": "email"}]}
 
 The admin group is deliberately *not* stored in the database. It is the one
 credential that grants blanket authority, so it belongs with the deployment's
 configuration where it is subject to whatever review that config gets — not in
-a table that the application itself can rewrite.
+a table that the application itself can rewrite. The identity resolvers are here
+for the same reason: they decide who may sign in at all, so an application that
+could edit its own copy of them would be deciding that about itself. Where those
+resolvers *look* is ordinary data and lives in the database, administered on the
+admin page — see identity.py, which is also where the resolver list is
+interpreted and validated.
 """
 
 import json
@@ -31,6 +38,7 @@ ENV_ADMIN_GROUP = "SETBUILDER_ADMIN_GROUP"
 ENV_DATABASE = "SETBUILDER_DB"
 ENV_SECRET_KEY = "SETBUILDER_SECRET_KEY"
 ENV_MOCK_LOGIN = "SETBUILDER_MOCK_LOGIN"
+ENV_IDENTITY_RESOLVERS = "SETBUILDER_IDENTITY_RESOLVERS"
 
 DEFAULT_ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
 DEFAULT_DATABASE = "setbuilder.db"
@@ -89,6 +97,31 @@ def normalize_identifier(value):
     return ",".join(p for p in parts if p).lower()
 
 
+def escape_rdn_value(value):
+    """
+    Escape an RDN value per RFC 4514, so a name with a comma cannot alter a DN.
+
+    Lives here beside normalize_identifier because both the publisher (building
+    group DNs from expression names) and the identity resolvers (building a
+    user DN from a provider claim) need it, and in both cases the value comes
+    from somewhere the application does not control.
+    """
+    text = str(value)
+    out = []
+    for i, ch in enumerate(text):
+        if ch in '\\,+"<>;=':
+            out.append("\\" + ch)
+        elif ch == "\x00":
+            out.append("\\00")
+        elif ch == " " and (i == 0 or i == len(text) - 1):
+            out.append("\\ ")
+        elif ch == "#" and i == 0:
+            out.append("\\#")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 @dataclass(frozen=True)
 class Config:
     admin_group: str
@@ -97,6 +130,11 @@ class Config:
     secret_key_is_ephemeral: bool
     mock_login: bool
     oauth: dict          # provider name -> resolved settings
+
+    # How a provider identity becomes a directory DN: an ordered list of
+    # resolver objects, interpreted by identity.py, which also validates them.
+    # Empty means the default, matching the verified email address.
+    identity_resolvers: tuple
 
     @property
     def admin_group_key(self):
@@ -169,7 +207,33 @@ def load(env=None):
         secret_key_is_ephemeral=ephemeral,
         mock_login=mock_login,
         oauth=_resolve_oauth(env),
+        identity_resolvers=_resolve_identity_resolvers(env, file_values),
     )
+
+
+def _resolve_identity_resolvers(env, file_values):
+    """
+    The identity resolver list, as data. What each entry *means* is identity.py's
+    business; all that happens here is reading it from wherever it was written.
+
+    In the environment it is JSON, because a resolver has settings of its own
+    and flattening those into more environment variables would make the common
+    case — one line in a config file — the awkward one. A bare strategy name is
+    accepted for the simplest case, so SETBUILDER_IDENTITY_RESOLVERS=email works.
+    """
+    raw = env.get(ENV_IDENTITY_RESOLVERS)
+    if raw is None or raw == "":
+        value = file_values.get("identity_resolvers")
+        return tuple(value) if isinstance(value, list) else ()
+
+    text = raw.strip()
+    if not text.startswith(("[", "{")):
+        return tuple({"strategy": name.strip()} for name in text.split(",") if name.strip())
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"{ENV_IDENTITY_RESOLVERS} is not valid JSON: {e}") from e
+    return tuple(value) if isinstance(value, list) else (value,)
 
 
 def _resolve_oauth(env):

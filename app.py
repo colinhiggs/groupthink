@@ -9,6 +9,7 @@ from flask import Flask, g, jsonify, redirect, request, render_template, url_for
 import auth
 import config
 import db
+import identity
 import ldap_client
 import publish
 import set_expr
@@ -56,6 +57,13 @@ if _cfg.secret_key_is_ephemeral:
         "%s is not set; using a random key. Sessions will not survive a restart "
         "and will not work across multiple processes.", config.ENV_SECRET_KEY
     )
+
+# A resolver list is only ever exercised at sign-in, so a typo in it would
+# otherwise surface as the first person of the day being unable to get in.
+try:
+    identity.configured_resolvers()
+except config.ConfigError as _e:
+    raise SystemExit(f"{config.ENV_IDENTITY_RESOLVERS}: {_e}")
 
 # Endpoints reachable without a session. Everything else requires one.
 PUBLIC_ENDPOINTS = {"auth.login", "auth.start", "auth.callback", "auth.mock_login", "static"}
@@ -303,6 +311,12 @@ def api_admin_overview():
                         "scope_dn": g["source_scope_dn"]} for g in grants],
         })
 
+    identities = [
+        {**_identity_branch_json(b),
+         "server_name": server_names.get(b["server_id"], "")}
+        for b in store.list_identity_branches(conn)
+    ]
+
     # The publication plan answers "which published sets are stored where":
     # one entry per folder that has output locations, with the nodes it covers.
     plan = []
@@ -326,9 +340,66 @@ def api_admin_overview():
     unpublished = _unpublished_expressions(conn)
 
     return jsonify({"servers": servers, "sources": sources,
+                    "identities": identities,
+                    "identity_fallback": _identity_fallback(identities),
+                    "identity_resolvers": _resolver_summary(),
                     "publications": plan, "folders": folders,
                     "unpublished": unpublished,
                     "admin_group": config.current().admin_group})
+
+
+def _identity_branch_json(row):
+    return {
+        "id": row["id"],
+        "server_id": row["server_id"],
+        "base_dn": row["base_dn"],
+        "label": row["label"],
+        "user_filter": row["user_filter"],
+        "enabled": bool(row["enabled"]),
+    }
+
+
+def _identity_fallback(identities):
+    """
+    What sign-in does when no identity branch is enabled: fall back to the one
+    directory named in the environment. Worth saying on the page, because an
+    empty list otherwise looks like nobody can sign in, when in fact the lookup
+    has quietly gone somewhere else.
+    """
+    if any(b["enabled"] for b in identities):
+        return None
+    branch = identity.env_branch()
+    return {"base_dn": branch["base_dn"], "user_filter": branch["user_filter"],
+            "mock": ldap_client.USE_MOCK}
+
+
+def _resolver_summary():
+    """
+    How this deployment turns a provider identity into a directory entry.
+
+    Read-only: resolvers are deployment configuration, like the admin group,
+    and this application does not get to rewrite the rules about who may sign
+    in to it.
+    """
+    try:
+        specs = identity.configured_resolvers()
+    except config.ConfigError as e:
+        return [{"strategy": "misconfigured", "detail": str(e)}]
+    summary = []
+    for spec in specs:
+        detail = ""
+        if spec["strategy"] == "email":
+            detail = ", ".join(spec.get("attributes") or identity.DEFAULT_EMAIL_ATTRIBUTES)
+        elif spec["strategy"] == "attribute":
+            detail = f"{spec['attribute']} = the {spec['claim']} claim"
+        elif spec["strategy"] == "template":
+            detail = spec["dn"]
+        elif spec["strategy"] == "python":
+            detail = spec["handler"]
+        elif spec["strategy"] == "command":
+            detail = " ".join(spec["command"])
+        summary.append({"strategy": spec["strategy"], "detail": detail})
+    return summary
 
 
 def _all_folders(conn):
@@ -427,6 +498,70 @@ def api_admin_delete_source_branch(branch_id):
     store.delete_source_branch(conn, principal, branch_id)
     conn.commit()
     return jsonify({"ok": True})
+
+
+@app.post("/api/admin/identity-branches")
+def api_admin_add_identity_branch():
+    """Body: {server_id, base_dn, label, user_filter?, enabled?}"""
+    principal = _require_admin_request()
+    conn = get_conn()
+    body = request.get_json(force=True, silent=True) or {}
+    for field in ("base_dn", "label"):
+        if not (body.get(field) or "").strip():
+            return jsonify({"error": f"{field} is required"}), 400
+    if body.get("server_id") is None:
+        return jsonify({"error": "server_id is required"}), 400
+
+    branch_id = store.add_identity_branch(
+        conn, principal, body["server_id"], body["base_dn"].strip(),
+        body["label"].strip(), (body.get("user_filter") or "").strip() or None,
+        enabled=body.get("enabled", True))
+    conn.commit()
+    return jsonify({"id": branch_id}), 201
+
+
+@app.put("/api/admin/identity-branches/<int:branch_id>")
+def api_admin_update_identity_branch(branch_id):
+    """Body: {label?, user_filter?, enabled?}"""
+    principal = _require_admin_request()
+    conn = get_conn()
+    body = request.get_json(force=True, silent=True) or {}
+    fields = {}
+    if "label" in body:
+        fields["label"] = (body.get("label") or "").strip()
+    if "user_filter" in body:
+        fields["user_filter"] = (body.get("user_filter") or "").strip() or None
+    if "enabled" in body:
+        fields["enabled"] = bool(body["enabled"])
+    store.update_identity_branch(conn, principal, branch_id, **fields)
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/admin/identity-branches/<int:branch_id>")
+def api_admin_delete_identity_branch(branch_id):
+    principal = _require_admin_request()
+    conn = get_conn()
+    store.delete_identity_branch(conn, principal, branch_id)
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.get("/api/admin/identity-branches/<int:branch_id>/users")
+def api_admin_identity_branch_users(branch_id):
+    """
+    Who this branch would find, and how many.
+
+    The quickest way to tell a base DN that is right from one that is a level
+    off — which otherwise shows up as people being unable to sign in.
+    """
+    _require_admin_request()
+    conn = get_conn()
+    row = store.get_identity_branch(conn, branch_id)
+    server = store.get_server(conn, row["server_id"])
+    branch = {"base_dn": row["base_dn"], "user_filter": row["user_filter"]}
+    users = ldap_client.list_users_in(branch, dict(server))
+    return jsonify({"count": len(users), "users": users[:25]})
 
 
 @app.get("/api/admin/publish/preview")
@@ -574,7 +709,7 @@ def api_users():
     principal = auth.real_principal()
     if not principal.is_admin:
         raise store.PermissionDenied("Only administrators may list directory users")
-    return jsonify({"users": ldap_client.list_users()})
+    return jsonify({"users": identity.list_users(get_conn())})
 
 
 @app.post("/api/impersonate")
@@ -1409,6 +1544,10 @@ def seed_mock_directory():
     can actually build something. Only runs against the mock directory and only
     while the database has no servers in it.
 
+    An identity branch is seeded alongside it, because sign-in has to find
+    people somewhere and a developer should see the same arrangement a real
+    deployment has rather than the unconfigured fallback.
+
     No output location is seeded: where evaluated groups get written is a real
     decision about a real directory, and guessing one would be worse than
     leaving the admin page to say there is nowhere yet.
@@ -1421,6 +1560,8 @@ def seed_mock_directory():
         admin = store.Principal.create("system", [config.current().admin_group])
         server = store.add_server(conn, admin, "mock", "ldap://mock.example.com")
         store.add_source_branch(conn, admin, server, "ou=groups,dc=example,dc=com", "Mock groups")
+        store.add_identity_branch(conn, admin, server, "ou=people,dc=example,dc=com",
+                                  "Mock people")
 
 
 db.bootstrap()

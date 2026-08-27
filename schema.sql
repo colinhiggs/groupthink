@@ -66,6 +66,44 @@ CREATE TABLE IF NOT EXISTS source_branch (
 
 
 -- ---------------------------------------------------------------------------
+-- Identity branches
+-- ---------------------------------------------------------------------------
+--
+-- Where people are looked up. An OAuth provider establishes who somebody is, in
+-- whatever terms it uses; the permission model is written in DNs; these are the
+-- branches where that join is made.
+--
+-- Separate from source_branch, and deliberately so. Listing a directory here
+-- says it may assert *who a person is*, which is a far stronger statement than
+-- being allowed to supply groups: an entry it returns becomes the identity the
+-- whole permission model is then evaluated against. Nothing outside these
+-- branches can ever become a signed-in DN, which is what keeps a mistake in a
+-- resolver — or in a service owner's own callout — from reaching further than
+-- the directories an administrator chose.
+
+CREATE TABLE IF NOT EXISTS identity_branch (
+    id            INTEGER PRIMARY KEY,
+    server_id     INTEGER NOT NULL REFERENCES ldap_server(id) ON DELETE CASCADE,
+    base_dn       TEXT    NOT NULL,
+    base_dn_key   TEXT    NOT NULL,
+    label         TEXT    NOT NULL,
+
+    -- Which entries under base_dn count as people. Narrowing this is the way to
+    -- keep service accounts, contacts or disabled entries from signing in.
+    user_filter   TEXT    NOT NULL DEFAULT '(objectClass=inetOrgPerson)',
+
+    -- Turned off without being forgotten: a directory being migrated away from
+    -- stops being consulted, and its settings survive to be turned back on.
+    enabled       INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+
+    created_at    TEXT    NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (server_id, base_dn)
+);
+
+CREATE INDEX IF NOT EXISTS idx_identity_branch_server ON identity_branch(server_id);
+
+
+-- ---------------------------------------------------------------------------
 -- The published set tree
 -- ---------------------------------------------------------------------------
 --

@@ -4,17 +4,19 @@ Sign-in, sessions, and impersonation.
 Two halves that must not be confused with each other:
 
   Authentication  an OAuth2 / OpenID Connect provider (Google, Microsoft, or the
-                  development mock) establishes *who someone is*, as an email
-                  address the provider has verified.
+                  development mock) establishes *who someone is*, in whatever
+                  terms it uses — usually a verified email address, sometimes a
+                  tenant object id or an identifier of the organisation's own.
 
   Authorisation   the directory decides *what they may do*, from the DN and
-                  group memberships belonging to that address.
+                  group memberships belonging to that identity.
 
-The join between them is the email address, resolved to a DN by
-ldap_client.find_user_by_email. Someone with no directory entry cannot be
-authorised at all, so a successful provider sign-in with no matching entry is a
-refusal — never a session with reduced rights, which would be much harder to
-reason about.
+The join between them is identity.resolve, which is where a deployment says how
+its provider's claims correspond to directory entries and which directories to
+look in; this module does not know or care how that is arranged. Someone with no
+directory entry cannot be authorised at all, so a successful provider sign-in
+with no matching entry is a refusal — never a session with reduced rights, which
+would be much harder to reason about.
 
 Nothing from the provider beyond the verified email and a display name is kept.
 Access and refresh tokens are deliberately discarded once identity is
@@ -41,6 +43,7 @@ from flask import (Blueprint, current_app, redirect, render_template, request,
                    session, url_for)
 
 import config
+import identity as identity_module
 import ldap_client
 import store
 
@@ -107,7 +110,7 @@ def impersonating():
 
 
 def _principal_for(dn):
-    return store.Principal.create(dn, ldap_client.member_of(dn))
+    return store.Principal.create(dn, identity_module.groups_for(dn))
 
 
 def real_principal():
@@ -178,7 +181,7 @@ def login():
         "login.html",
         providers=providers,
         error=request.args.get("error"),
-        mock_users=ldap_client.list_users() if cfg.mock_login else [],
+        mock_users=identity_module.list_users() if cfg.mock_login else [],
         mock_enabled=cfg.mock_login,
     ), (200 if providers else 503)
 
@@ -207,51 +210,53 @@ def callback(provider):
         claims = token.get("userinfo") or {}
         if not claims:
             claims = client.userinfo(token=token)
-        email, name = _identity_from_claims(claims)
-        dn = _directory_dn_for(email)
+        who = _identity_from_claims(provider, claims)
+        dn = _directory_dn_for(who, unverified_email=claims.get("email_verified") is False)
     except LoginError as e:
         return redirect(url_for("auth.login", error=str(e)))
     except Exception as e:                       # provider or network failure
         log.warning("oauth callback failed for %s: %s", provider, e)
         return redirect(url_for("auth.login", error=f"Sign-in with {provider} failed."))
 
-    _establish_session(dn, email, name, provider)
+    _establish_session(dn, who.email, who.name, provider)
     return redirect(url_for("index"))
 
 
-def _identity_from_claims(claims):
+def _identity_from_claims(provider, claims):
     """
-    Pull a *verified* email and a display name out of the provider's claims.
+    The provider's assertion, with any *unverified* email removed.
 
-    An unverified email is rejected. Google will happily assert an address the
-    account has not proven it owns, and treating that as an identity would let
-    someone claim a colleague's directory entry by putting their address on a
-    fresh account.
+    Google will happily assert an address the account has not proven it owns,
+    and letting that be matched against a directory entry would let someone
+    claim a colleague's by putting their address on a fresh account. Microsoft
+    does not send email_verified at all; addresses in a tenant directory are
+    controlled by the tenant, so absence is accepted while an explicit false is
+    not.
+
+    Dropping the address rather than refusing the sign-in outright is what lets
+    a deployment join on something better than an email — a tenant object id,
+    an employee number — without being held to the quality of a claim it does
+    not use. With nothing else to match on, resolution then fails and says so.
     """
     email = (claims.get("email") or claims.get("preferred_username") or "").strip()
-    if not email:
-        raise LoginError("The provider did not supply an email address.")
-
-    verified = claims.get("email_verified")
-    # Microsoft does not send email_verified; addresses in a tenant directory are
-    # controlled by the tenant, so absence is accepted while an explicit false
-    # is not.
-    if verified is False:
-        raise LoginError(f"{email} has not been verified with the provider.")
+    if email and claims.get("email_verified") is False:
+        log.info("sign-in: ignoring unverified address %s from %s", email, provider)
+        email = ""
 
     name = (claims.get("name") or claims.get("given_name") or email).strip()
-    return email, name
+    return identity_module.Identity(provider=provider, email=email, name=name, claims=claims)
 
 
-def _directory_dn_for(email):
-    dn = ldap_client.find_user_by_email(email)
-    if not dn:
-        log.info("sign-in refused: no directory entry for %s", email)
-        raise LoginError(
-            f"{email} signed in successfully, but has no entry in the directory, "
-            "so there is nothing to grant it. Ask an administrator to add it."
-        )
-    return dn
+def _directory_dn_for(who, unverified_email=False):
+    try:
+        return identity_module.resolve(who).dn
+    except identity_module.IdentityError as e:
+        message = str(e)
+        if unverified_email:
+            message += (" The address this account signed in with has not been "
+                        "verified with the provider, so it was not used.")
+        log.info("sign-in refused for %s: %s", who, message)
+        raise LoginError(message) from e
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +277,7 @@ def mock_login():
         return redirect(url_for("auth.login", error="Development sign-in is disabled."))
 
     dn = (request.form.get("user_dn") or "").strip()
-    if not dn or not ldap_client.user_exists(dn):
+    if not dn or not identity_module.user_exists(dn):
         return redirect(url_for("auth.login", error="Choose a directory user to sign in as."))
 
     display = ldap_client.member_display(dn)
@@ -301,7 +306,7 @@ def start_impersonating(target_dn):
         raise store.Conflict("No user given to impersonate")
     if config.normalize_identifier(target_dn) == config.normalize_identifier(actor.dn):
         raise store.Conflict("You are already signed in as that user")
-    if not ldap_client.user_exists(target_dn):
+    if not identity_module.user_exists(target_dn):
         raise store.Conflict(f"No directory entry for {target_dn}")
 
     session[SESSION_IMPERSONATING] = target_dn

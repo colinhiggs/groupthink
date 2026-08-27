@@ -603,6 +603,173 @@ def group_display(dn, server=None):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Looking people up in a named branch
+# ---------------------------------------------------------------------------
+#
+# These take the branch to search rather than reading one out of the
+# environment, so a deployment with several directories can be asked about each
+# of them in turn. identity.py owns the question of *which* branches; this is
+# only how to ask one.
+#
+# `branch` is a plain dict (base_dn, user_filter) and `server` the row for the
+# directory it lives on, exactly as they come out of the database.
+
+# How the mock directory answers an attribute match. The mock holds three
+# things about a person, so anything else simply does not match — which is
+# honest: matching on employeeNumber is a real-directory arrangement and
+# pretending otherwise would make development prove something it cannot.
+_MOCK_USER_FIELDS = {
+    "mail": "email", "email": "email", "userprincipalname": "email",
+    "cn": "name", "displayname": "name", "name": "name",
+    "uid": "uid", "samaccountname": "uid",
+}
+
+
+def _mock_user_field(dn, user, field):
+    if field == "uid":
+        return _rdn_of(dn)
+    return user.get(field, "")
+
+
+def _mock_users_under(base_dn):
+    for dn, user in _MOCK_USERS.items():
+        if not base_dn or _dn_under(dn, base_dn):
+            yield dn, user
+
+
+def _user_record(dn, user):
+    return {"dn": dn, "name": user.get("name") or dn, "email": user.get("email", "")}
+
+
+def attribute_filter(pairs, user_filter=None):
+    """
+    An LDAP filter matching any of (attribute, value), inside `user_filter`.
+
+    Values are escaped here rather than by the caller: several of the callers
+    are resolvers configured by a service owner, and a filter assembled from an
+    unescaped provider claim is an injection waiting to happen — a value of
+    `*` alone would otherwise match the whole branch.
+    """
+    from ldap3.utils.conv import escape_filter_chars
+
+    terms = "".join(f"({attr}={escape_filter_chars(str(value))})" for attr, value in pairs)
+    match = terms if len(pairs) == 1 else f"(|{terms})"
+    return f"(&{user_filter}{match})" if user_filter else match
+
+
+def find_users_by_attributes(branch, pairs, server=None, limit=DEFAULT_SEARCH_LIMIT):
+    """People in `branch` whose attribute matches any of `pairs`."""
+    if USE_MOCK:
+        wanted = [(_MOCK_USER_FIELDS.get(str(a).lower()), str(v).strip().lower())
+                  for a, v in pairs]
+        out = []
+        for dn, user in _mock_users_under(branch.get("base_dn")):
+            for field, value in wanted:
+                if field and value and _mock_user_field(dn, user, field).strip().lower() == value:
+                    out.append(_user_record(dn, user))
+                    break
+        return out[:limit]
+    return find_users_by_filter(
+        branch, attribute_filter(pairs, branch.get("user_filter")), server, limit)
+
+
+def find_users_by_filter(branch, filter_string, server=None, limit=DEFAULT_SEARCH_LIMIT):
+    """
+    People in `branch` matching a filter that somebody else composed.
+
+    The mock directory cannot answer this — it has no filter engine — so it
+    returns nothing rather than guessing, and identity.py says so out loud.
+    """
+    if USE_MOCK:
+        return []
+
+    from ldap3 import SUBTREE
+
+    conn = _connection_for(server)
+    conn.search(search_base=branch["base_dn"], search_filter=filter_string,
+                search_scope=SUBTREE, attributes=["cn", "mail", "uid"],
+                size_limit=max(1, min(int(limit), MAX_SEARCH_LIMIT)))
+    users = [{"dn": e.entry_dn,
+              "name": str(e.cn) if "cn" in e else e.entry_dn,
+              "email": str(e.mail) if "mail" in e else ""}
+             for e in conn.entries]
+    conn.unbind()
+    return users
+
+
+def list_users_in(branch, server=None, limit=MAX_SEARCH_LIMIT):
+    """Everyone in one identity branch."""
+    if USE_MOCK:
+        return sorted((_user_record(dn, u) for dn, u in _mock_users_under(branch.get("base_dn"))),
+                      key=lambda u: u["name"].lower())[:limit]
+    users = find_users_by_filter(
+        branch, branch.get("user_filter") or "(objectClass=inetOrgPerson)", server, limit)
+    return sorted(users, key=lambda u: u["name"].lower())
+
+
+def user_in_branch(dn, branch, server=None):
+    """
+    Whether `dn` is a person in `branch` — the check that stops any resolver,
+    built in or supplied by a service owner, from producing a DN outside the
+    directories an administrator chose to trust for identity.
+    """
+    # An empty base is the environment fallback, which is the whole directory:
+    # there is no branch to be outside of, so only existence is in question.
+    base_dn = branch.get("base_dn")
+    if base_dn and not _dn_under(dn, base_dn):
+        return False
+    if USE_MOCK:
+        wanted = config.normalize_identifier(dn)
+        return any(config.normalize_identifier(u) == wanted
+                   for u, _ in _mock_users_under(branch.get("base_dn")))
+
+    from ldap3 import BASE
+
+    conn = _connection_for(server)
+    # Searched with the branch's own user filter, so an entry that exists but is
+    # not a person there — a service account, a contact — is not a sign-in.
+    conn.search(search_base=dn, search_filter=branch.get("user_filter") or "(objectClass=*)",
+                search_scope=BASE, attributes=["cn"])
+    found = bool(conn.entries)
+    conn.unbind()
+    return found
+
+
+def groups_for_user(dn, server=None, base_dn=None):
+    """
+    Group DNs for a user on a named server, rather than the env-configured one.
+
+    memberOf first, then the reverse search, exactly as member_of does — this
+    is that function with somewhere to ask rather than one place to ask.
+    """
+    if USE_MOCK:
+        return member_of(dn)
+
+    from ldap3 import SUBTREE, BASE
+    from ldap3.utils.conv import escape_filter_chars
+
+    conn = _connection_for(server)
+    conn.search(search_base=dn, search_filter="(objectClass=*)", search_scope=BASE,
+                attributes=["memberOf"])
+    if conn.entries and "memberOf" in conn.entries[0]:
+        groups = set(conn.entries[0].memberOf.values)
+        conn.unbind()
+        return groups
+
+    search_base = base_dn or os.environ.get("LDAP_BASE_DN")
+    if not search_base:
+        conn.unbind()
+        return set()
+    safe = escape_filter_chars(dn)
+    conn.search(search_base=search_base,
+                search_filter=f"(&(objectClass=groupOfNames)(member={safe}))",
+                search_scope=SUBTREE, attributes=["cn"])
+    groups = {e.entry_dn for e in conn.entries}
+    conn.unbind()
+    return groups
+
+
 def list_users():
     """
     Every person in the directory: [{"dn", "name", "email"}].

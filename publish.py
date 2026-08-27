@@ -58,21 +58,10 @@ def system_principal():
     return store.Principal.create("system:publisher", [config.current().admin_group])
 
 
-def escape_rdn_value(value):
-    """Escape an RDN value per RFC 4514, so a name with a comma cannot alter a DN."""
-    out = []
-    for i, ch in enumerate(str(value)):
-        if ch in '\\,+"<>;=':
-            out.append("\\" + ch)
-        elif ch == "\x00":
-            out.append("\\00")
-        elif ch == " " and (i == 0 or i == len(str(value)) - 1):
-            out.append("\\ ")
-        elif ch == "#" and i == 0:
-            out.append("\\#")
-        else:
-            out.append(ch)
-    return "".join(out)
+# Escaping an RDN value per RFC 4514, so a name with a comma cannot alter a DN.
+# It lives in config because the identity resolvers build a DN out of a provider
+# claim and need exactly the same treatment; neither side owns it.
+escape_rdn_value = config.escape_rdn_value
 
 
 def child_dn(name, parent_dn, attr):

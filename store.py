@@ -239,6 +239,7 @@ def delete_server(conn, principal, server_id, force=False):
     _require_admin(principal, "delete an LDAP server")
     get_server(conn, server_id)
     branches = _rows(conn, "SELECT * FROM source_branch WHERE server_id = ?", (server_id,))
+    branches += _rows(conn, "SELECT * FROM identity_branch WHERE server_id = ?", (server_id,))
     if branches and not force:
         labels = ", ".join(f"'{b['label']}'" for b in branches)
         raise Conflict(
@@ -290,6 +291,96 @@ def delete_source_branch(conn, principal, branch_id):
     _require_admin(principal, "delete a source branch")
     get_source_branch(conn, branch_id)
     _guard_integrity(lambda: conn.execute("DELETE FROM source_branch WHERE id = ?", (branch_id,)))
+
+
+# ---------------------------------------------------------------------------
+# Identity branches
+# ---------------------------------------------------------------------------
+#
+# Where users are looked up when somebody signs in. Kept apart from source
+# branches because the trust is different in kind: a source branch supplies
+# groups to build expressions from, while an identity branch decides who a
+# signed-in person *is*, and therefore what the whole permission model is
+# evaluated against.
+
+DEFAULT_USER_FILTER = "(objectClass=inetOrgPerson)"
+
+
+def add_identity_branch(conn, principal, server_id, base_dn, label,
+                        user_filter=None, enabled=True):
+    """Register a base DN to look users up in. Administrative."""
+    _require_admin(principal, "register an identity branch")
+    get_server(conn, server_id)
+    cur = _guard_integrity(lambda: conn.execute(
+        """INSERT INTO identity_branch
+               (server_id, base_dn, base_dn_key, label, user_filter, enabled)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (server_id, base_dn, _norm(base_dn), label,
+         (user_filter or DEFAULT_USER_FILTER).strip(), 1 if enabled else 0),
+    ))
+    return cur.lastrowid
+
+
+def get_identity_branch(conn, branch_id):
+    row = _row(conn, "SELECT * FROM identity_branch WHERE id = ?", (branch_id,))
+    if row is None:
+        raise NotFound(f"No such identity branch: {branch_id}")
+    return row
+
+
+def list_identity_branches(conn, enabled_only=False):
+    """
+    Every identity branch, in a stable order.
+
+    Ordered by id rather than by label: sign-in searches all of them and
+    refuses an ambiguous match, so the order is for people reading the page,
+    not something the outcome depends on.
+    """
+    clause = " WHERE enabled = 1" if enabled_only else ""
+    return _rows(conn, f"SELECT * FROM identity_branch{clause} ORDER BY id")
+
+
+def update_identity_branch(conn, principal, branch_id, label=_UNSET,
+                           user_filter=_UNSET, enabled=_UNSET):
+    """
+    Change an identity branch. Its server and base DN are what it *is*, so
+    moving those means registering a different branch.
+    """
+    _require_admin(principal, "change an identity branch")
+    get_identity_branch(conn, branch_id)
+    sets, args = [], []
+    if label is not _UNSET:
+        sets.append("label = ?")
+        args.append(label)
+    if user_filter is not _UNSET:
+        filter_string = (user_filter or DEFAULT_USER_FILTER).strip()
+        if not (filter_string.startswith("(") and filter_string.endswith(")")):
+            raise Conflict("A user filter must be a parenthesised LDAP filter, "
+                           "such as (objectClass=inetOrgPerson)")
+        sets.append("user_filter = ?")
+        args.append(filter_string)
+    if enabled is not _UNSET:
+        sets.append("enabled = ?")
+        args.append(1 if enabled else 0)
+    if not sets:
+        return
+    args.append(branch_id)
+    _guard_integrity(lambda: conn.execute(
+        f"UPDATE identity_branch SET {', '.join(sets)} WHERE id = ?", args))
+
+
+def delete_identity_branch(conn, principal, branch_id):
+    """
+    Stop looking users up here.
+
+    Deliberately allowed even when it is the last one: a deployment with none
+    falls back to the single directory named in the environment, which is the
+    arrangement a small installation starts with.
+    """
+    _require_admin(principal, "delete an identity branch")
+    get_identity_branch(conn, branch_id)
+    _guard_integrity(lambda: conn.execute(
+        "DELETE FROM identity_branch WHERE id = ?", (branch_id,)))
 
 
 # ---------------------------------------------------------------------------

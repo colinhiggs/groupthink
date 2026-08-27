@@ -50,49 +50,45 @@ class Base(unittest.TestCase):
 
 
 class TestClaims(unittest.TestCase):
+    """
+    What the provider asserted, before any directory is consulted.
+
+    An unverified address is dropped rather than refused outright: a deployment
+    that joins on something better than an email — a tenant object id, an
+    employee number — should not be held to the quality of a claim it does not
+    use. With nothing else to match on, resolution fails a moment later, which
+    the next class covers.
+    """
+
     def setUp(self):
         import auth
         self.auth = auth
 
-    def test_verified_email_is_accepted(self):
-        email, name = self.auth._identity_from_claims(
-            {"email": "alice@example.com", "email_verified": True, "name": "Alice"})
-        self.assertEqual((email, name), ("alice@example.com", "Alice"))
+    def claims(self, claims):
+        return self.auth._identity_from_claims("google", claims)
 
-    def test_explicitly_unverified_email_is_refused(self):
+    def test_a_verified_email_is_carried_through(self):
+        who = self.claims({"email": "alice@example.com", "email_verified": True,
+                           "name": "Alice"})
+        self.assertEqual((who.email, who.name), ("alice@example.com", "Alice"))
+
+    def test_an_explicitly_unverified_email_is_dropped(self):
         # Google will assert an address an account has not proven it owns.
-        with self.assertRaises(self.auth.LoginError):
-            self.auth._identity_from_claims(
-                {"email": "victim@example.com", "email_verified": False})
+        who = self.claims({"email": "victim@example.com", "email_verified": False})
+        self.assertEqual(who.email, "")
 
     def test_absent_verification_is_accepted(self):
         # Microsoft omits email_verified; tenant addresses are tenant-controlled.
-        email, _ = self.auth._identity_from_claims({"email": "bob@example.com"})
-        self.assertEqual(email, "bob@example.com")
-
-    def test_missing_email_is_refused(self):
-        with self.assertRaises(self.auth.LoginError):
-            self.auth._identity_from_claims({"name": "Nobody"})
+        self.assertEqual(self.claims({"email": "bob@example.com"}).email,
+                         "bob@example.com")
 
     def test_preferred_username_is_used_when_email_is_absent(self):
-        email, _ = self.auth._identity_from_claims({"preferred_username": "carla@example.com"})
-        self.assertEqual(email, "carla@example.com")
+        self.assertEqual(self.claims({"preferred_username": "carla@example.com"}).email,
+                         "carla@example.com")
 
-
-class TestDirectoryJoin(unittest.TestCase):
-    def setUp(self):
-        import auth
-        import ldap_client
-        self.auth, self.ldap = auth, ldap_client
-
-    def test_known_email_maps_to_a_dn(self):
-        self.assertEqual(self.ldap.find_user_by_email("alice@example.com"), ALICE)
-        self.assertEqual(self.ldap.find_user_by_email("ALICE@EXAMPLE.COM"), ALICE)
-
-    def test_unknown_email_is_refused_rather_than_given_a_weak_session(self):
-        with self.assertRaises(self.auth.LoginError) as cm:
-            self.auth._directory_dn_for("stranger@example.com")
-        self.assertIn("no entry in the directory", str(cm.exception))
+    def test_every_claim_is_kept_for_the_resolvers_to_use(self):
+        who = self.claims({"email": "alice@example.com", "oid": "abc-123"})
+        self.assertEqual(who.claims["oid"], "abc-123")
 
 
 class TestSignInRequired(Base):

@@ -68,6 +68,41 @@
     </details>
   </section>
 
+  <!-- Identity branches -->
+  <section class="admin-card">
+    <h2>Identity branches <span class="hint">where people are looked up</span></h2>
+    <p class="hint admin-lead">
+      A provider says who somebody is; permissions here are written in DNs. These
+      are the branches where that join is made, and listing one says it may
+      assert who a person is — a stronger thing than supplying groups, which is
+      why it is kept separate from the source branches above.
+      <br>
+      All of them are searched, and a sign-in that matches entries in more than
+      one is refused rather than guessed at.
+    </p>
+
+    <div id="identity-resolvers" class="admin-resolvers"></div>
+    <div id="identity-list" class="admin-list"><p class="muted">Loading…</p></div>
+
+    <details class="admin-add">
+      <summary>Add an identity branch</summary>
+      <form id="identity-form" class="admin-form">
+        <label>Server <select name="server_id" required></select></label>
+        <label>Label <input name="label" required placeholder="Corporate staff"></label>
+        <label>Base DN <input name="base_dn" required placeholder="ou=people,dc=example,dc=com"></label>
+        <label>Who counts as a person
+          <input name="user_filter" placeholder="(objectClass=inetOrgPerson)">
+        </label>
+        <button class="btn btn-small" type="submit">Add identity branch</button>
+      </form>
+      <p class="hint admin-lead">
+        Narrowing the filter is how service accounts, contacts and disabled
+        entries are kept from signing in — they are entries under the same base
+        DN, and a directory will happily return them.
+      </p>
+    </details>
+  </section>
+
   <!-- Output locations -->
   <section class="admin-card">
     <h2>Output locations <span class="hint">where evaluated groups are written</span></h2>

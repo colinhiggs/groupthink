@@ -965,6 +965,31 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
 }
 .publish-btn:hover:not(:disabled) { border-color: var(--union); }
 
+/* Identity resolvers: configuration on show, not something editable here. */
+.admin-resolvers {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.admin-resolvers .admin-sub { margin-top: 0; }
+.admin-resolvers .hint { display: block; margin-top: 8px; }
+.resolver-order {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--muted);
+}
+.resolver-row .admin-name { font-family: var(--mono); font-size: 11.5px; }
+.resolver-bad .admin-name, .resolver-bad .admin-detail { color: var(--minus); }
+
 .schedule-row { border-bottom: none; padding-bottom: 2px; }
 .schedule-row .admin-detail { flex: 1 1 auto; }
 .schedule-interval {
