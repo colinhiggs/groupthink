@@ -2,6 +2,7 @@ import datetime
 import logging
 import os
 import re
+import sys
 
 from flask import Flask, g, jsonify, redirect, request, render_template, url_for
 
@@ -222,7 +223,10 @@ def admin_page():
         return render_template("admin_denied.html", message=str(e)), 403
     return render_template("admin.html", user=principal_summary(),
                            session_info=auth.session_summary(),
-                           mock_mode=ldap_client.USE_MOCK)
+                           mock_mode=ldap_client.USE_MOCK,
+                           # The actual command for this install, so it can be
+                           # copied into a crontab rather than reconstructed.
+                           worker_command=f"{sys.executable} -m publish_worker")
 
 
 def _server_json(row):
@@ -264,6 +268,7 @@ def _location_json(conn, loc, server_names):
         ],
         "active_run": _run_json(store.active_run(conn, loc["id"])),
         "last_run": _run_json(store.last_run(conn, loc["id"])),
+        "schedule": store.schedule_state(conn, loc["id"]),
     }
 
 
@@ -510,14 +515,22 @@ def api_admin_add_output_location():
         body["base_dn"].strip(), body["label"].strip(),
         bind_dn=(body.get("bind_dn") or "").strip() or None,
         bind_password_env=(body.get("bind_password_env") or "").strip() or None)
+    if body.get("publish_interval_seconds"):
+        store.set_publish_schedule(conn, principal, location_id,
+                                   interval_seconds=body["publish_interval_seconds"])
     conn.commit()
     return jsonify({"id": location_id}), 201
 
 
 @app.put("/api/admin/output-locations/<int:location_id>")
 def api_admin_update_output_location(location_id):
-    """Body: {label?, bind_dn?, bind_password_env?} — an empty bind_dn hands
-    writing back to the server's own credentials."""
+    """
+    Body: {label?, bind_dn?, bind_password_env?, publish_interval_seconds?, paused?}
+
+    An empty bind_dn hands writing back to the server's own credentials; a null
+    interval stops the location being published on a schedule at all, leaving it
+    to be run by hand.
+    """
     principal = _require_admin_request()
     conn = get_conn()
     body = request.get_json(force=True, silent=True) or {}
@@ -527,7 +540,17 @@ def api_admin_update_output_location(location_id):
     for key in ("bind_dn", "bind_password_env"):
         if key in body:
             kwargs[key] = (body[key] or "").strip() or None
-    store.update_output_location(conn, principal, location_id, **kwargs)
+    if kwargs:
+        store.update_output_location(conn, principal, location_id, **kwargs)
+
+    schedule = {}
+    if "publish_interval_seconds" in body:
+        schedule["interval_seconds"] = body["publish_interval_seconds"] or None
+    if "paused" in body:
+        schedule["paused"] = bool(body["paused"])
+    if schedule:
+        store.set_publish_schedule(conn, principal, location_id, **schedule)
+
     conn.commit()
     return jsonify({"ok": True})
 

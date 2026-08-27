@@ -97,6 +97,16 @@
         <label>Base DN <input name="base_dn" required placeholder="ou=setbuilder,dc=example,dc=com"></label>
         <label>Write as <input name="bind_dn" placeholder="blank to use the server's own identity"></label>
         <label>Password env var <input name="bind_password_env" placeholder="SETS_WRITE_PASSWORD"></label>
+        <label>Publish
+          <select name="publish_interval_seconds">
+            <option value="">By hand only</option>
+            <option value="300">Every 5 minutes</option>
+            <option value="900">Every 15 minutes</option>
+            <option value="3600" selected>Hourly</option>
+            <option value="21600">Every 6 hours</option>
+            <option value="86400">Daily</option>
+          </select>
+        </label>
         <button class="btn btn-small" type="submit">Add output location</button>
       </form>
       <p class="hint admin-lead">
@@ -104,6 +114,29 @@
         access to this branch and nothing else, so a wrong base DN is refused by the
         directory rather than acted on.
       </p>
+    </details>
+
+    <details class="admin-add">
+      <summary>How scheduled publishing runs</summary>
+      <div class="admin-form admin-form-prose">
+        <p>
+          Nothing here runs on a timer by itself. A command on this host asks which
+          locations are due and publishes those; how often each is published is set
+          above and stored with the location, not in the scheduler.
+        </p>
+        <pre class="admin-code">*/5 * * * *  {{ worker_command }}</pre>
+        <p>
+          On Windows, point Task Scheduler at the same command with
+          <code>-m publish_worker</code> as its arguments. Add <code>--list</code> to
+          see what is due without publishing, or <code>--dry-run</code> to report the
+          changes without making them.
+        </p>
+        <p>
+          Firing it more often than the shortest interval is fine and expected: a
+          location that is not due is skipped, and one already being written is left
+          to the worker that holds it.
+        </p>
+      </div>
     </details>
 
     <div id="unpublished" class="admin-unpublished" hidden></div>

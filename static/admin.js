@@ -288,6 +288,7 @@ function renderOutputs() {
       rm.addEventListener("click", () => deleteOutputLocation(loc));
       lr.appendChild(rm);
       locs.appendChild(lr);
+      locs.appendChild(scheduleRow(loc));
       locs.appendChild(runStatusRow(loc));
     });
     block.appendChild(locs);
@@ -313,6 +314,83 @@ function renderUnpublished() {
     `${items.length === 1 ? "it is" : "they are"} defined here but written nowhere.</p>` +
     items.map(i => `<div class="admin-grant-row"><span>${esc(i.path[i.path.length - 1])}</span>` +
                    `<span class="admin-detail">${esc(i.path.join(" / "))}</span></div>`).join("");
+}
+
+// --- schedules --------------------------------------------------------------
+//
+// How often a location is published is stored with the location, not in
+// whatever fires the worker. Changing it here is enough — nobody has to touch a
+// crontab, and the page can say when the next run is expected.
+
+const INTERVALS = [
+  ["", "By hand only"],
+  ["300", "Every 5 minutes"],
+  ["900", "Every 15 minutes"],
+  ["3600", "Hourly"],
+  ["21600", "Every 6 hours"],
+  ["86400", "Daily"],
+];
+
+function scheduleRow(loc) {
+  const row = el("div", "admin-grant-row schedule-row");
+  const sched = loc.schedule || {};
+
+  const select = document.createElement("select");
+  select.className = "schedule-interval";
+  select.title = "How often a scheduled run publishes this location";
+  INTERVALS.forEach(([value, label]) => {
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = label;
+    opt.selected = String(sched.interval_seconds || "") === value;
+    select.appendChild(opt);
+  });
+  // An interval the presets do not cover still has to be shown honestly.
+  if (sched.interval_seconds && !INTERVALS.some(([v]) => v === String(sched.interval_seconds))) {
+    const opt = document.createElement("option");
+    opt.value = String(sched.interval_seconds);
+    opt.textContent = `Every ${sched.interval_seconds}s`;
+    opt.selected = true;
+    select.appendChild(opt);
+  }
+  select.addEventListener("change", () => setSchedule(loc, { interval: select.value }));
+  row.appendChild(select);
+
+  const pause = el("button", "admin-link", sched.paused ? "resume" : "pause");
+  pause.title = sched.paused
+    ? "Let scheduled runs write this location again"
+    : "Stop scheduled runs writing this location, without forgetting the interval";
+  pause.addEventListener("click", () => setSchedule(loc, { paused: !sched.paused }));
+  row.appendChild(pause);
+
+  row.appendChild(el("span", "admin-detail", esc(scheduleSummary(sched))));
+  return row;
+}
+
+function scheduleSummary(sched) {
+  if (sched.paused) return "paused — scheduled runs skip it";
+  if (!sched.interval_seconds) return "published only when you ask";
+  if (sched.due) return `due now (${sched.reason})`;
+  if (sched.next_due_at) {
+    const failed = sched.failures
+      ? ` · backing off after ${sched.failures} failed run${sched.failures === 1 ? "" : "s"}`
+      : "";
+    return `next due ${sched.next_due_at}${failed}`;
+  }
+  return sched.reason || "";
+}
+
+async function setSchedule(loc, { interval, paused }) {
+  const body = {};
+  if (interval !== undefined) body.publish_interval_seconds = interval ? Number(interval) : null;
+  if (paused !== undefined) body.paused = paused;
+  try {
+    await api("PUT", `/api/admin/output-locations/${loc.id}`, body);
+    status(`Schedule updated for “${loc.label}”.`, "ok");
+    loadOverview();
+  } catch (err) {
+    status(err.message, "error");
+  }
 }
 
 // --- publishing runs --------------------------------------------------------
@@ -585,6 +663,7 @@ async function addOutputBranch(e) {
     base_dn: field(form, "base_dn").value.trim(),
     bind_dn: field(form, "bind_dn").value.trim(),
     bind_password_env: field(form, "bind_password_env").value.trim(),
+    publish_interval_seconds: Number(field(form, "publish_interval_seconds").value) || null,
   };
   try {
     await api("POST", "/api/admin/output-locations", values);

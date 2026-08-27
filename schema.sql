@@ -143,6 +143,13 @@ CREATE TABLE IF NOT EXISTS output_location (
     bind_dn            TEXT,
     bind_password_env  TEXT,
 
+    -- How often a scheduled run should write this location. NULL means it is
+    -- never published on a timer and only ever by hand: writing to a directory
+    -- on a schedule should be something somebody chose, not something that
+    -- starts happening because a row was added.
+    publish_interval_seconds  INTEGER,
+    paused                    INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+
     created_at   TEXT    NOT NULL DEFAULT (datetime('now')),
 
     -- One destination cannot be claimed twice: two locations writing the same

@@ -199,9 +199,20 @@ def _ensure_column(conn, table, column, declaration):
     return True
 
 
+# Columns added to tables that already exist, as (table, column, declaration).
+# Keep this in step with schema.sql: a column added there alone reaches new
+# databases only.
+ADDITIVE_COLUMNS = (
+    ("output_location", "bind_dn", "TEXT"),
+    ("output_location", "bind_password_env", "TEXT"),
+    ("output_location", "publish_interval_seconds", "INTEGER"),
+    ("output_location", "paused", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
 def apply_additive_migrations(conn):
     """
-    Columns added to tables that already exist.
+    Add any of ADDITIVE_COLUMNS that this database is missing.
 
     schema.sql uses CREATE TABLE IF NOT EXISTS, which does nothing at all to a
     table that is already there — so a new column in the file never reaches an
@@ -210,10 +221,7 @@ def apply_additive_migrations(conn):
     the rebuild in migrate().
     """
     added = []
-    for table, column, declaration in (
-        ("output_location", "bind_dn", "TEXT"),
-        ("output_location", "bind_password_env", "TEXT"),
-    ):
+    for table, column, declaration in ADDITIVE_COLUMNS:
         if _ensure_column(conn, table, column, declaration):
             added.append(f"{table}.{column}")
     if added:

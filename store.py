@@ -614,6 +614,143 @@ def last_run(conn, location_id):
                 (location_id,))
 
 
+# ---------------------------------------------------------------------------
+# When a location is next due
+# ---------------------------------------------------------------------------
+#
+# There is no scheduler here, deliberately. Something outside — cron, a systemd
+# timer, Task Scheduler — fires often and dumbly; all this has to answer is
+# "which locations are due now?", which is a comparison against the finishing
+# time already recorded in publish_run. That leaves no tick loop to write, no
+# catch-up rules, and nothing to get wrong about daylight saving.
+
+BACKOFF_CEILING_SECONDS = 6 * 3600
+
+
+def _parse_time(value):
+    from datetime import datetime
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def utcnow():
+    """The clock the database writes with, so comparisons are like for like."""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+
+
+def consecutive_failures(conn, location_id):
+    """How many runs have failed in a row since the last success."""
+    count = 0
+    for row in _rows(conn,
+                     "SELECT state FROM publish_run WHERE location_id = ? ORDER BY id DESC",
+                     (location_id,)):
+        if row["state"] == SUCCEEDED:
+            break
+        if row["state"] == RUNNING:
+            continue
+        count += 1
+    return count
+
+
+def effective_interval(interval_seconds, failures):
+    """
+    The wait before the next attempt, stretched after repeated failures.
+
+    Without this a location whose target is unreachable retries every tick for
+    as long as that lasts, filling the history with the same error and hammering
+    a directory that is already unwell. Capped, so it always recovers on its own
+    once the target comes back.
+    """
+    if not failures:
+        return interval_seconds
+    return min(interval_seconds * (2 ** failures), BACKOFF_CEILING_SECONDS)
+
+
+def schedule_state(conn, location_id, now=None):
+    """
+    Whether a location is due, and why or why not. Used by the worker to pick
+    what to run and by the admin page to say when the next run is expected.
+    """
+    from datetime import timedelta
+
+    now = now or utcnow()
+    location = get_output_location(conn, location_id)
+    interval = location["publish_interval_seconds"]
+    state = {"location_id": location_id, "interval_seconds": interval,
+             "paused": bool(location["paused"]), "due": False,
+             "next_due_at": None, "failures": 0, "reason": None}
+
+    if location["paused"]:
+        state["reason"] = "paused"
+        return state
+    if not interval:
+        state["reason"] = "not scheduled"
+        return state
+    if active_run(conn, location_id) is not None:
+        state["reason"] = "a run is already in progress"
+        return state
+
+    last = _row(conn,
+                """SELECT * FROM publish_run
+                    WHERE location_id = ? AND finished_at IS NOT NULL
+                    ORDER BY id DESC LIMIT 1""", (location_id,))
+    if last is None:
+        state.update(due=True, reason="never published")
+        return state
+
+    state["failures"] = failures = consecutive_failures(conn, location_id)
+    wait = effective_interval(interval, failures)
+    finished = _parse_time(last["finished_at"])
+    if finished is None:
+        state.update(due=True, reason="last run has no finishing time")
+        return state
+
+    due_at = finished + timedelta(seconds=wait)
+    state["next_due_at"] = due_at.strftime("%Y-%m-%d %H:%M:%S")
+    if now >= due_at:
+        state.update(due=True, reason="due")
+    else:
+        state["reason"] = ("waiting after %d failed run%s" % (failures, "" if failures == 1 else "s")
+                           if failures else "waiting")
+    return state
+
+
+def due_locations(conn, now=None):
+    """Every location a scheduled run should write right now."""
+    now = now or utcnow()
+    due = []
+    for location in list_output_locations(conn):
+        if schedule_state(conn, location["id"], now)["due"]:
+            due.append(location)
+    return due
+
+
+def set_publish_schedule(conn, principal, location_id, interval_seconds=_UNSET, paused=_UNSET):
+    """Change how often a location is published, or stop scheduling it."""
+    _require_admin(principal, "change a publishing schedule")
+    get_output_location(conn, location_id)
+    sets, args = [], []
+    if interval_seconds is not _UNSET:
+        if interval_seconds is not None and int(interval_seconds) < 60:
+            raise Conflict("A publishing interval below a minute would spend "
+                           "more time reading the directory than anything else")
+        sets.append("publish_interval_seconds = ?")
+        args.append(int(interval_seconds) if interval_seconds else None)
+    if paused is not _UNSET:
+        sets.append("paused = ?")
+        args.append(1 if paused else 0)
+    if not sets:
+        return
+    args.append(location_id)
+    _guard_integrity(lambda: conn.execute(
+        f"UPDATE output_location SET {', '.join(sets)} WHERE id = ?", args))
+
+
 def run_history(conn, location_id, limit=20):
     return _rows(conn,
                  "SELECT * FROM publish_run WHERE location_id = ? ORDER BY id DESC LIMIT ?",

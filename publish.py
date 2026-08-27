@@ -479,18 +479,31 @@ def apply_location(conn, location, plan_entry, evaluator, ldap=ldap_client,
 
 
 def apply(conn, location_id=None, ldap=ldap_client, worker_id=None,
-          allow_bulk_delete=False, max_deletes=MAX_DELETES):
+          allow_bulk_delete=False, max_deletes=MAX_DELETES, location_ids=None):
     """
-    Publish every output location, or one of them. Writes.
+    Publish every output location, or a chosen set of them. Writes.
+
+    `location_ids` is what a scheduled tick passes: the locations that are due.
+    Running them together rather than one invocation each matters — they share
+    one Evaluator, so the source directory is read once for the whole tick and
+    every location sees the same snapshot of it. That is also why nothing here
+    needs staggering: a hundred locations coming due at once is one pass, not a
+    hundred.
 
     A location held by another worker is skipped rather than waited for, and a
     failure against one does not stop the rest — the report says which is which.
     """
+    wanted = None
+    if location_ids is not None:
+        wanted = {int(i) for i in location_ids}
+    if location_id is not None:
+        wanted = {int(location_id)} if wanted is None else wanted | {int(location_id)}
+
     evaluator = Evaluator(conn, ldap=ldap)
     reports = []
     for plan_entry in store.publication_plan(conn):
         for location in plan_entry["locations"]:
-            if location_id is not None and location["id"] != location_id:
+            if wanted is not None and location["id"] not in wanted:
                 continue
             reports.append(apply_location(
                 conn, location, plan_entry, evaluator, ldap=ldap, worker_id=worker_id,

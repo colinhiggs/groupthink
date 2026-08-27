@@ -183,12 +183,12 @@ class TestMigration(unittest.TestCase):
         conn.close()
 
         summary = db.bootstrap(self.path)
-        self.assertEqual(sorted(summary["added_columns"]),
-                         ["output_location.bind_dn", "output_location.bind_password_env"])
+        expected = sorted(f"{table}.{column}" for table, column, _ in db.ADDITIVE_COLUMNS
+                          if table == "output_location")
+        self.assertEqual(sorted(summary["added_columns"]), expected)
         conn = db.connect(self.path)
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(output_location)")}
-        self.assertIn("bind_dn", cols)
-        self.assertIn("bind_password_env", cols)
+        self.assertTrue(set(c for _, c, _ in db.ADDITIVE_COLUMNS) <= cols)
         conn.close()
         # And it is not repeated.
         self.assertIsNone(db.bootstrap(self.path))

@@ -965,6 +965,33 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
 }
 .publish-btn:hover:not(:disabled) { border-color: var(--union); }
 
+.schedule-row { border-bottom: none; padding-bottom: 2px; }
+.schedule-row .admin-detail { flex: 1 1 auto; }
+.schedule-interval {
+  padding: 3px 6px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 11px;
+}
+.admin-form-prose { display: block; font-size: 12.5px; line-height: 1.7; color: var(--muted); }
+.admin-form-prose p { margin: 0 0 10px; }
+.admin-form-prose code { font-family: var(--mono); color: var(--text); }
+.admin-code {
+  margin: 0 0 10px;
+  padding: 9px 11px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  overflow-x: auto;
+  white-space: pre;
+}
+
 /* Publishing run status */
 .run-status { border-bottom: none; padding-top: 2px; }
 .run-status .admin-detail { flex: 1 1 auto; }
