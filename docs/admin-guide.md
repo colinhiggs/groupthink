@@ -1,0 +1,483 @@
+# Set Builder — Administrator Guide
+
+Set Builder lets people compose LDAP groups using set operations (union,
+intersect, minus) over groups and over other saved expressions, then
+publishes the evaluated result back into a directory as real groups. This
+guide covers installing, configuring, and running the application. For how
+to use it once it's running, see [User Guide](user-guide.md).
+
+## Contents
+
+- [Requirements](#requirements)
+- [Quick start (development / evaluation)](#quick-start-development--evaluation)
+- [Running for real](#running-for-real)
+- [Configuration reference](#configuration-reference)
+- [Directory model: servers, branches, output locations](#directory-model-servers-branches-output-locations)
+- [Identity: how sign-in becomes a directory DN](#identity-how-sign-in-becomes-a-directory-dn)
+- [Permissions and the admin group](#permissions-and-the-admin-group)
+- [Publishing: how and when groups get written](#publishing-how-and-when-groups-get-written)
+- [The admin page](#the-admin-page)
+- [Backup, migration, and upgrades](#backup-migration-and-upgrades)
+- [Troubleshooting](#troubleshooting)
+
+---
+
+## Requirements
+
+- Python 3.11+
+- A SQLite-capable filesystem for the application's own database (this is
+  *not* where LDAP data lives — it stores expressions, permissions, and
+  configuration about your directories)
+- Network access to the LDAP/AD server(s) you intend to read from and write to
+- One or more OAuth2 / OpenID Connect providers (Google and/or Microsoft) if
+  you want real sign-in, or the built-in mock sign-in for development
+
+Install dependencies into a virtual environment:
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+## Quick start (development / evaluation)
+
+By default the application runs against a **mock directory** built into
+`ldap_client.py` — a small fixed set of people and groups — so you can try it
+out with no LDAP server at all.
+
+```bash
+python app.py
+```
+
+This starts on port 5050 (override with `PORT`). On first run it creates
+`setbuilder.db` in the working directory and seeds it with a mock LDAP
+server, a source branch (`ou=groups,dc=example,dc=com`), and an identity
+branch (`ou=people,dc=example,dc=com`) so there's something to build
+expressions from immediately.
+
+Because no OAuth provider is configured, the sign-in page offers **mock
+login**: pick any of the ten seeded people and sign in as them, no
+credentials required. This bypass is automatic in mock mode and is refused
+outright against a real directory unless you explicitly turn it on (see
+`SETBUILDER_MOCK_LOGIN` below) — never do that in production.
+
+The seeded admin group is `cn=set-builder-admins,ou=groups,dc=example,dc=com`;
+Alice, Dev Patel, and a few others are members of it in the mock data, so
+sign in as one of them to see the admin page at `/admin`.
+
+## Running for real
+
+Running against a real directory takes three decisions, each covered in more
+detail further down:
+
+1. **Register at least one LDAP server, a source branch, and an identity
+   branch** on the admin page (or via the API) — this is what previously came
+   from environment variables alone; those variables still work as a
+   fallback (see [Identity](#identity-how-sign-in-becomes-a-directory-dn)).
+2. **Configure at least one OAuth2 provider**, or run with mock login
+   deliberately enabled for a closed pilot.
+3. **Set a persistent secret key.** The application refuses to start with an
+   OAuth provider configured and no `SETBUILDER_SECRET_KEY` — a random key
+   would invalidate every session on restart and can't be shared across
+   multiple worker processes, and sessions are the entire authentication
+   boundary.
+
+Minimal example for a production-like run:
+
+```bash
+export LDAP_MOCK=0
+export SETBUILDER_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export SETBUILDER_DB=/var/lib/setbuilder/setbuilder.db
+export SETBUILDER_ADMIN_GROUP="cn=set-builder-admins,ou=groups,dc=example,dc=com"
+export GOOGLE_CLIENT_ID=...
+export GOOGLE_CLIENT_SECRET=...
+export LDAP1_BIND_PASSWORD=...   # named by the server you register on the admin page
+
+python app.py
+```
+
+Run it under a real WSGI server (gunicorn, waitress, etc.) for anything
+beyond a quick trial; `app.run()` in `app.py` is Flask's development server.
+
+`SETBUILDER_SECURE_COOKIES` controls the session cookie's `Secure` flag —
+it defaults on unless explicitly set to `0`, so serve over HTTPS or set it
+to `0` for a plain-HTTP internal trial only.
+
+## Configuration reference
+
+Every setting can come from an environment variable, or from a JSON file
+named by `SETBUILDER_CONFIG`. **The environment always wins**, so a
+deployment can override one key of a shared config file without copying the
+whole thing. The config file uses the same names, lowercased, without the
+prefix:
+
+```json
+{
+  "admin_group": "cn=set-builder-admins,ou=groups,dc=example,dc=com",
+  "database": "/var/lib/setbuilder/setbuilder.db",
+  "identity_resolvers": [{"strategy": "email"}]
+}
+```
+
+| Environment variable | Config file key | Default | Purpose |
+|---|---|---|---|
+| `SETBUILDER_CONFIG` | — | none | Path to a JSON config file (optional) |
+| `SETBUILDER_ADMIN_GROUP` | `admin_group` | `cn=set-builder-admins,ou=groups,dc=example,dc=com` | The one group with blanket authority. See [Permissions](#permissions-and-the-admin-group). |
+| `SETBUILDER_DB` | `database` | `setbuilder.db` | Path to the application's own SQLite database |
+| `SETBUILDER_SECRET_KEY` | `secret_key` | none (random if unset) | Flask session signing key. **Required** once any OAuth provider is configured. |
+| `SETBUILDER_MOCK_LOGIN` | `mock_login` | on if `LDAP_MOCK=1`, off otherwise | Whether the dev-only mock sign-in is offered |
+| `SETBUILDER_IDENTITY_RESOLVERS` | `identity_resolvers` | `[{"strategy": "email"}]` | How a signed-in provider identity is matched to a directory entry. See [Identity](#identity-how-sign-in-becomes-a-directory-dn). |
+| `SETBUILDER_SECURE_COOKIES` | — | on | Set to `0` to allow the session cookie over plain HTTP (development only) |
+
+The admin group and the identity resolvers are deliberately **not** stored
+in the database, even though an administrator can do almost everything else
+from the admin page. Both decide who has ultimate control of the
+application — the admin group grants blanket authority, and the resolvers
+decide who can sign in as whom — so both live in the deployment's own
+configuration, subject to whatever review that gets, rather than in a table
+the application itself could rewrite.
+
+### LDAP connection variables
+
+These configure the **environment-level fallback directory** used before
+any server is registered in the database, and are still read by a couple of
+mock-mode code paths. Once you've registered servers, branches, and output
+locations on the admin page, you generally won't need most of these day to
+day — but `LDAP_MOCK` and the bind credentials named by each server's
+`bind_password_env` remain relevant.
+
+| Variable | Purpose |
+|---|---|
+| `LDAP_MOCK` | `1` (default) uses the built-in mock directory; `0` requires a real LDAP connection |
+| `LDAP_URL` | e.g. `ldaps://ldap.example.com:636` — used by the plain env-configured connection |
+| `LDAP_BIND_DN` / `LDAP_BIND_PASSWORD` | Credentials for that connection |
+| `LDAP_BASE_DN` | Base DN for groups, when no source branch is registered |
+| `LDAP_USER_BASE_DN` | Base DN for people, when no identity branch is registered (falls back to `LDAP_BASE_DN`) |
+| `LDAP_USER_FILTER` | Which entries count as people (default `(objectClass=inetOrgPerson)`) |
+| `LDAP_GROUP_FILTER` | Which entries count as groups (default `(objectClass=groupOfNames)`) |
+| `LDAP_CONTAINER_FILTER` | Which entries count as containers/OUs when browsing |
+
+For anything beyond a single directory, prefer registering servers and
+branches on the admin page — that's how the application supports **multiple**
+source and output directories, which these single-value environment
+variables can't express.
+
+### OAuth2 providers
+
+A provider is enabled by supplying **both** its client id and secret; supplying
+only one is treated as a misconfiguration and refuses to start (a
+half-configured provider would look like a working sign-in option to your
+users).
+
+| Provider | Client ID | Client Secret | Notes |
+|---|---|---|---|
+| Google | `GOOGLE_CLIENT_ID` | `GOOGLE_CLIENT_SECRET` | — |
+| Microsoft | `MICROSOFT_CLIENT_ID` | `MICROSOFT_CLIENT_SECRET` | `MICROSOFT_TENANT` restricts sign-in to one Entra tenant; unset (`common`) accepts any tenant plus personal Microsoft accounts, which usually isn't what you want for an internal tool. |
+
+Register the redirect URI as `https://your-host/auth/<provider>/callback`
+(e.g. `.../auth/google/callback`) with the provider. PKCE is used
+automatically; no further provider-side configuration is required beyond the
+usual OAuth app registration.
+
+## Directory model: servers, branches, output locations
+
+Everything about *which* directories the application talks to, and for
+what purpose, is stored in its own database and administered on `/admin`
+(or via the `/api/admin/*` endpoints). Three concepts:
+
+- **Servers** (`ldap_server`) — a directory connection: URI, optional bind
+  DN, and the *name* of an environment variable holding the bind password
+  (never the password itself — secrets stay out of the database and its
+  backups).
+- **Source branches** (`source_branch`) — a base DN on a server that
+  expressions may read groups from. Read access to a source branch is
+  granted per-group via [permissions](#permissions-and-the-admin-group).
+- **Identity branches** (`identity_branch`) — a base DN on a server, plus a
+  filter, naming who counts as a person for sign-in purposes. See
+  [Identity](#identity-how-sign-in-becomes-a-directory-dn).
+- **Output locations** (`output_location`) — a folder in the saved
+  expression tree gets one or more places in a directory it's written to.
+  Each output location can write as a different identity than the server's
+  own (`bind_dn` + its own `bind_password_env`), which is the intended
+  arrangement: an LDAP admin gives the application full access to one branch
+  they've created for it, and the application delegates control of
+  sub-branches within that using the same permission mechanism it uses for
+  everything else. Where a folder inside another folder has its own output
+  location, the deeper one wins for its subtree, so every group is written
+  exactly once per chain.
+
+A folder with two output locations is published to both — that's what
+"mirroring a published set" means here; it's a property of the tree, not a
+separate concept.
+
+## Identity: how sign-in becomes a directory DN
+
+An OAuth2 provider tells you *who somebody is*, in whatever terms it uses —
+usually a verified email, sometimes a tenant object id or another claim of
+the organisation's own. The permission model is written entirely in DNs.
+Two independent decisions bridge that gap, both configurable:
+
+### Where to look: identity branches
+
+Register one or more **identity branches** on the admin page — a base DN on
+a registered server, plus the filter that decides which entries there count
+as people (default `(objectClass=inetOrgPerson)`; narrow it to keep out
+service accounts, contacts, or disabled entries, which are otherwise
+ordinary entries under the same base DN that a directory will happily
+return).
+
+- Every *enabled* branch is searched. If a sign-in matches distinct entries
+  in more than one branch, it's **refused**, not resolved by picking one —
+  silently picking one is how somebody could end up with another person's
+  permissions.
+- If no identity branch is registered at all, sign-in falls back to the
+  single directory named by `LDAP_USER_BASE_DN` / `LDAP_BASE_DN` — the
+  arrangement a small installation starts with. The admin page says so
+  explicitly when this is happening.
+- The "who does this find?" button next to each branch runs a live count —
+  the fastest way to notice a base DN that's a level off from the one you
+  meant.
+
+### How to match: resolvers
+
+`identity_resolvers` (config file) / `SETBUILDER_IDENTITY_RESOLVERS`
+(environment, as JSON) is an **ordered list** of resolvers; the first one
+that finds a match wins. Validated at startup, so a typo is a refusal to
+start rather than a mystery for the first person who tries to sign in.
+
+| Strategy | Settings | What it does |
+|---|---|---|
+| `email` (default) | `attributes` (optional list) | Matches the verified email against `mail` / `userPrincipalName` |
+| `attribute` | `claim`, `attribute` | Matches one OAuth claim against one directory attribute — a stronger join than email, since people's addresses change but an object id usually doesn't |
+| `template` | `dn` | Builds a DN directly from claims, e.g. `"uid={email_local},ou=people,dc=example,dc=com"`. Placeholders: `{email}`, `{email_local}`, `{email_domain}`, `{provider}`, `{name}`, `{claims[somekey]}`. Every substituted value is RDN-escaped. The built DN still has to exist in a real identity branch — a template is a shortcut for the search, not a way around the check. |
+| `python` | `handler` (`"module:function"`) | Calls a Python function you supply |
+| `command` | `command` (argv list), `timeout` (seconds, default 5) | Runs an external program you supply |
+
+Example, matching Entra's `oid` claim against `employeeNumber`, falling back
+to email:
+
+```json
+{"identity_resolvers": [
+  {"strategy": "attribute", "claim": "oid", "attribute": "employeeNumber"},
+  {"strategy": "email"}
+]}
+```
+
+#### Writing a callout (`python` or `command`)
+
+Both get the same input and must answer in the same shapes, so a callout can
+be prototyped as a Python function and moved to an external program later
+without changing what it computes.
+
+**Input** — a dict (Python) or JSON on stdin (program):
+
+```json
+{"provider": "microsoft", "email": "person@example.com",
+ "name": "A Person", "claims": {"...": "..."}}
+```
+
+**Output** — one of the following, as a Python return value or JSON on
+stdout:
+
+```json
+{"dn": "uid=person,ou=people,dc=example,dc=com"}   // confirm this entry
+{"attribute": "employeeNumber", "value": "40119"}  // search for this
+{"email": "person@example.com"}                    // search by email
+{"filter": "(&(objectClass=person)(x=y))"}         // search with this filter, as written
+{"error": "explanation shown to the user"}         // refuse
+null                                                 // no opinion; try the next resolver
+```
+
+A bare string is shorthand for `{"dn": "..."}`. `filter` is passed to the
+directory exactly as given, so a handler using it is responsible for its own
+escaping — prefer `attribute`, which is escaped for you.
+
+A **program** exits `0` having printed one of the JSON shapes above, or
+exits **`3`** to mean "no opinion" without printing anything. Any other exit
+status, a timeout, or unparseable output is treated as a **failure** — the
+sign-in is refused outright rather than falling through to a weaker
+resolver, because a resolver meant to be authoritative failing open would be
+exactly the wrong direction to fail in. The program is run without a shell
+and receives nothing from the provider on its command line — only on stdin —
+so nothing in a claim can become part of a command.
+
+#### Why callouts can't be used to bypass authorization
+
+Whatever a resolver does, two rules always hold, and they're what make it
+safe to run someone else's code here:
+
+1. A resolver never returns an identity — only something to **look up**. The
+   directory always gives the final answer.
+2. That answer must be a person inside a **configured identity branch**. A
+   handler that returns some other DN entirely — even a real one, like an
+   admin group — is refused and logged.
+
+So the worst a buggy or malicious resolver can do is match the wrong person
+inside a directory an administrator already trusts to say who people are —
+never invent an identity, and never reach outside the branches you've
+registered.
+
+## Permissions and the admin group
+
+The admin group (`SETBUILDER_ADMIN_GROUP`) can do everything: read any
+source branch, read and write anywhere in the published set tree, and
+administer servers, branches, and output locations. It's deliberately kept
+out of the database for the reasons above.
+
+Everyone else's access is **additive** — there are no deny rules, and write
+implies read. The strongest applicable grant wins, inherited down the
+published-set tree via a materialised path, so granting write on a folder
+grants it on everything under that folder too (which is the intended model
+of sub-delegation: give a team write on their folder and let them build
+underneath it).
+
+Three kinds of grant, all managed via the API or the tree UI's "access"
+buttons (visible to whoever already has write access to that node):
+
+- **Read a source branch** — which groups a saved expression is even allowed
+  to reference. Can be scoped to a sub-DN of the branch rather than the
+  whole thing.
+- **Read a folder or expression** in the published set tree.
+- **Write a folder or expression** — implies read, and implies the ability
+  to create things under a folder.
+
+An expression's **owner** always has read+write on it and everything under
+it, regardless of other grants.
+
+## Publishing: how and when groups get written
+
+Evaluating expressions and writing the results into LDAP is a distinct step
+from saving them — a saved expression is only application data until a
+folder covering it has an output location.
+
+### Manual publishing
+
+The admin page's **"Preview what publishing would change"** button runs a
+full dry run: it reads every source group involved and reports what would be
+created, updated, and deleted at every output location, without writing
+anything. Use this before turning on a schedule, and any time you're unsure
+what a change to an expression will do downstream.
+
+### The publishing worker
+
+`publish_worker.py` is the command a platform scheduler (cron, a systemd
+timer, Windows Task Scheduler) runs. This is a deliberate design choice: the
+worker does not run its own timer loop. A dumb, frequent external trigger
+plus a database that knows what's actually due means no catch-up logic to
+get wrong, no daylight-saving edge cases, and a scheduler failure that's
+visible as *the scheduler's own* failure (cron logs it) rather than a
+silent stopped worker indistinguishable from an idle one.
+
+```bash
+# see what's due without publishing anything
+python -m publish_worker --list
+
+# publish everything currently due
+python -m publish_worker
+
+# publish one location regardless of its schedule
+python -m publish_worker --location 3
+
+# publish everything, ignoring schedules entirely
+python -m publish_worker --all
+
+# report what would change, without writing
+python -m publish_worker --dry-run
+```
+
+Exit status is `0` if everything that ran succeeded, `1` otherwise, so a
+scheduler that reports failures reports these. Example cron line (fire it
+every 5 minutes; only locations actually due get published):
+
+```
+*/5 * * * *  /srv/setbuilder/.venv/bin/python -m publish_worker
+```
+
+Or a Windows Task Scheduler action:
+
+```
+Program:   C:\setbuilder\.venv\Scripts\python.exe
+Arguments: -m publish_worker
+Start in:  C:\setbuilder
+```
+
+**How often each location publishes is set on the admin page**, per
+location, not in the scheduler — the scheduler only decides how often to
+*ask*. A new output location is never published automatically until you
+choose an interval; leave it on "by hand only" for something you'll publish
+manually or via `--location`.
+
+Repeated failures on one location back off exponentially (capped at 6
+hours) rather than retrying every tick, so an unreachable target doesn't
+fill the run history with the same error every 5 minutes and doesn't hammer
+a directory that's already unwell. It recovers on its own once the target
+comes back. A location already being written by another worker is skipped
+for that tick rather than queued.
+
+### Safety mechanisms
+
+- **Leases**: only one worker writes a given output location at a time,
+  enforced at the database level (not just in application logic), with a
+  time-based lease so a crashed worker doesn't wedge the location forever.
+  An administrator can break a stuck lease from the admin page as a last
+  resort.
+- **Bulk-delete guard**: a run that would delete more than `MAX_DELETES`
+  (25) entries at one location is refused unless `--allow-bulk-delete` is
+  passed (or the equivalent API flag) — a sanity check against a
+  misconfigured expression suddenly evaluating to almost nothing.
+- **Scoped write credentials**: an output location's `bind_dn` should be an
+  account your directory admin created with write access to exactly the
+  branch it writes and nothing else, so a wrong base DN is refused by the
+  directory itself rather than acted on.
+
+## The admin page
+
+Reachable at `/admin` by any member of the admin group. Sections:
+
+- **Directory servers** — register/remove LDAP servers.
+- **Source branches** — register base DNs expressions may read from, and
+  grant which groups may read each one.
+- **Identity branches** — register base DNs users are looked up in, see who
+  each one currently finds, enable/disable without losing the configuration.
+- **Output locations** — see the whole publication plan (which folders
+  publish where), add/remove locations, set each one's publishing interval
+  and pause it, view run history, break a stuck lease, and run a preview.
+
+## Backup, migration, and upgrades
+
+The application's database (`SETBUILDER_DB`) holds every saved expression,
+permission, server/branch/location registration, and publish run history —
+back it up like you would any other production database. It does **not**
+hold LDAP data, credentials, or the admin group name.
+
+Schema changes that add columns to an existing table are applied
+automatically at startup (`db.bootstrap()`); nothing manual is required for
+an in-place upgrade across normal releases.
+
+## Troubleshooting
+
+**"SETBUILDER_SECRET_KEY must be set when an OAuth provider is configured"**
+— generate one and set it; see [Running for real](#running-for-real). This
+refusal exists so sessions survive a restart and work across multiple
+worker processes.
+
+**Nobody can sign in / "no matching entry was found"** — check the identity
+branches on the admin page (or the `LDAP_USER_BASE_DN` fallback if none are
+registered) with the "who does this find?" button; also check
+`identity_resolvers` matches how your provider actually asserts identity
+(inspect the claims your provider sends if in doubt).
+
+**"That sign-in matches more than one directory entry"** — the same person
+(by whatever the resolver matched on) exists in two identity branches as
+distinct DNs. Narrow one branch's base DN/filter, or remove the duplicate
+entry.
+
+**A location isn't publishing on schedule** — check it has a non-empty
+interval and isn't paused on the admin page; check the platform scheduler
+is actually invoking `publish_worker`; run `python -m publish_worker --list`
+by hand to see what the application currently thinks is due.
+
+**A publish run is stuck "running"** — the worker holding the lease likely
+died. Wait for the lease to expire on its own, or break it from the admin
+page if you're sure the worker isn't still alive (breaking a lease while its
+worker is still running risks two writers on the same subtree).
