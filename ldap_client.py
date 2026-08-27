@@ -496,6 +496,92 @@ def read_output_subtree(base_dn, server=None):
     return out
 
 
+class WriteError(Exception):
+    """A write the directory refused."""
+
+
+def _mock_parent_of(dn):
+    parts = dn.split(",", 1)
+    return parts[1].strip() if len(parts) == 2 else None
+
+
+def _mock_require_parent(dn, base_dn):
+    """
+    The mock enforces what a real directory would: you cannot create an entry
+    underneath something that does not exist.
+
+    This is deliberately strict. Publishing has to create containers before
+    their contents and delete contents before their containers, and a mock that
+    quietly accepted any order would let an ordering bug through to the one
+    place it would really hurt.
+    """
+    if dn == base_dn:
+        return                                  # its parent is outside our area
+    parent = _mock_parent_of(dn)
+    if parent and parent not in _MOCK_OUTPUT:
+        raise WriteError(f"Cannot create {dn}: {parent} does not exist")
+
+
+def create_container(dn, base_dn, server=None):
+    if USE_MOCK:
+        _mock_require_parent(dn, base_dn)
+        _MOCK_OUTPUT[dn] = {"kind": CONTAINER, "members": set()}
+        return
+    conn = _connection_for(server)
+    try:
+        if not conn.add(dn, "organizationalUnit", {"ou": _rdn_of(dn)}):
+            raise WriteError(f"Could not create {dn}: {conn.result}")
+    finally:
+        conn.unbind()
+
+
+def create_group(dn, members, base_dn, server=None):
+    if USE_MOCK:
+        _mock_require_parent(dn, base_dn)
+        _MOCK_OUTPUT[dn] = {"kind": GROUP, "members": set(members)}
+        return
+    conn = _connection_for(server)
+    try:
+        attrs = {"cn": _rdn_of(dn), "member": sorted(members)}
+        if not conn.add(dn, "groupOfNames", attrs):
+            raise WriteError(f"Could not create {dn}: {conn.result}")
+    finally:
+        conn.unbind()
+
+
+def set_group_members(dn, members, server=None):
+    if USE_MOCK:
+        if dn not in _MOCK_OUTPUT:
+            raise WriteError(f"Cannot modify {dn}: it does not exist")
+        _MOCK_OUTPUT[dn]["members"] = set(members)
+        return
+    from ldap3 import MODIFY_REPLACE
+
+    conn = _connection_for(server)
+    try:
+        if not conn.modify(dn, {"member": [(MODIFY_REPLACE, sorted(members))]}):
+            raise WriteError(f"Could not update {dn}: {conn.result}")
+    finally:
+        conn.unbind()
+
+
+def delete_entry(dn, server=None):
+    if USE_MOCK:
+        if dn not in _MOCK_OUTPUT:
+            raise WriteError(f"Cannot delete {dn}: it does not exist")
+        children = [d for d in _MOCK_OUTPUT if d != dn and _dn_under(d, dn)]
+        if children:
+            raise WriteError(f"Cannot delete {dn}: it still contains {len(children)} entries")
+        del _MOCK_OUTPUT[dn]
+        return
+    conn = _connection_for(server)
+    try:
+        if not conn.delete(dn):
+            raise WriteError(f"Could not delete {dn}: {conn.result}")
+    finally:
+        conn.unbind()
+
+
 def group_display(dn, server=None):
     """Name and member count for one group DN, or None if it is gone."""
     if USE_MOCK:

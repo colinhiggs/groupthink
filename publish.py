@@ -1,12 +1,10 @@
 """
-Working out what publishing would do — and, for now, only that.
+Publishing: turning saved expressions into real groups in a directory.
 
-A publishing run turns saved expressions into real groups with fully evaluated
-memberships, written under an output location's base DN with the same names and
-the same hierarchy as the published set tree. This module computes the plan and
-the difference from what is already there. **Nothing here writes to a
-directory.** The write side is deliberately absent until the plan can be read
-and trusted first.
+A run writes, under an output location's base DN, the groups a folder of the
+published set tree defines — with fully evaluated memberships, the same names,
+and the same hierarchy. preview() works out what a run would change without
+changing anything; apply() does it.
 
 The shape of a run, per output location:
 
@@ -23,6 +21,9 @@ The shape of a run, per output location:
      expression, at DNs mirroring the tree.
 
   4. The current entries are read back and compared.
+
+  5. apply() only: the location is leased, the difference is written, and the
+     run is recorded.
 
 Two things are deliberately excluded from a location's view. Subtrees belonging
 to a *nested* output location are skipped entirely — that is sub-delegation, and
@@ -208,6 +209,9 @@ def preview_location(conn, location, plan_entry, evaluator, ldap=ldap_client):
         "skipped_subtrees": skip,
         "create": [], "update": [], "delete": [],
         "unchanged": 0,
+        "current_count": 0,
+        "current_deletable": 0,
+        "cannot_write": [],
         "warnings": [],
         "error": None,
     }
@@ -239,8 +243,24 @@ def preview_location(conn, location, plan_entry, evaluator, ldap=ldap_client):
         report["error"] = f"Could not read the target: {e}"
         return report
     current = {dn: e for dn, e in current.items() if not _under_any(dn, skip)}
+    report["current_count"] = len(current)
+    # The base DN is never deleted, so it is not part of what a run could remove.
+    report["current_deletable"] = len([dn for dn in current if dn != base_dn])
 
     for dn, want in sorted(desired.items()):
+        # An empty group cannot be written at all: a standard groupOfNames
+        # requires at least one member. It is neither a create nor an update —
+        # counting it as one would leave the preview permanently reporting work
+        # that a run then declines to do, and a report that never reaches zero
+        # is a report nobody trusts.
+        if want["kind"] == GROUP and not want["members"]:
+            report["cannot_write"].append({"dn": dn, "reason": "no members"})
+            report["warnings"].append(
+                f"{dn} cannot be written: it has no members, and a standard "
+                "groupOfNames requires at least one. It needs a placeholder "
+                "member or a different objectClass.")
+            continue
+
         have = current.get(dn)
         if have is None:
             report["create"].append(_entry_summary(dn, want))
@@ -260,11 +280,6 @@ def preview_location(conn, location, plan_entry, evaluator, ldap=ldap_client):
             })
         else:
             report["unchanged"] += 1
-
-        if want["kind"] == GROUP and not want["members"]:
-            report["warnings"].append(
-                f"{dn} would have no members. A standard groupOfNames requires at "
-                "least one, so this needs a placeholder or a different objectClass.")
 
     for dn in sorted(current):
         if dn not in desired:
@@ -291,6 +306,208 @@ def _server_dict(server, info):
 def _env_set(name):
     import os
     return bool(os.environ.get(name))
+
+
+# ---------------------------------------------------------------------------
+# Applying
+# ---------------------------------------------------------------------------
+#
+# The dangerous half. Three things make it survivable:
+#
+#   - The lease. One worker writes a location at a time, and a run that loses
+#     its lease stops rather than writing over whoever took over.
+#   - The bulk-delete guard. A tree emptied by accident would otherwise be
+#     faithfully reproduced as mass deletion in a directory, which is the worst
+#     thing this program could do.
+#   - Ordering. Containers before their contents, contents before their
+#     containers. A directory refuses the wrong order, so getting it wrong
+#     means a half-applied run rather than silent damage — but half-applied is
+#     still worth avoiding.
+#
+# There are no transactions in LDAP, so a run is idempotent and re-runnable
+# rather than atomic. Running it twice changes nothing the second time.
+
+MAX_DELETES = 25
+LEASE_SECONDS = store.DEFAULT_LEASE_SECONDS
+
+
+def _depth(dn):
+    return dn.count(",")
+
+
+class BulkDeleteRefused(Exception):
+    """A run that would delete more than seems credible, stopped before writing."""
+
+
+def _check_delete_guard(report, max_deletes):
+    """
+    Refuse a run that would delete implausibly much.
+
+    An expression or folder deleted here becomes a deletion in a directory,
+    which is correct and is the point — but an accident upstream (a folder
+    removed by mistake, a base DN pointed at the wrong place) has the same
+    shape, and at that size the difference matters more than the delay.
+
+    Measured against what is actually deletable, which excludes the base DN:
+    the base is never removed, so counting it would mean "everything would go"
+    could never be true and the second rule would never fire.
+    """
+    deletes = len(report["delete"])
+    deletable = report["current_deletable"]
+    if deletes > max_deletes:
+        raise BulkDeleteRefused(
+            f"{deletes} entries would be deleted, more than the limit of {max_deletes}. "
+            "Check the preview, then run it again allowing bulk deletion if that is right.")
+    if deletes and deletable > 1 and deletes >= deletable:
+        raise BulkDeleteRefused(
+            f"Every one of the {deletable} entries under this location would be deleted. "
+            "Check the preview, then run it again allowing bulk deletion if that is right.")
+
+
+def apply_location(conn, location, plan_entry, evaluator, ldap=ldap_client,
+                   worker_id=None, max_deletes=MAX_DELETES, allow_bulk_delete=False):
+    """
+    Bring one output location into line with the tree. Writes.
+
+    Returns the same report a preview does, with `applied` saying whether it
+    got that far and the counts describing what was actually done.
+    """
+    worker_id = worker_id or store.default_worker_id()
+    report = preview_location(conn, location, plan_entry, evaluator, ldap)
+    report["applied"] = False
+    report["run_id"] = None
+    report["skipped"] = None
+
+    if report["error"]:
+        return report
+
+    run = store.acquire_lease(conn, location["id"], worker_id, seconds=LEASE_SECONDS)
+    conn.commit()
+    if run is None:
+        held = store.active_run(conn, location["id"])
+        report["skipped"] = (
+            f"Another run is already writing this location"
+            f"{' (' + held['worker_id'] + ')' if held else ''}.")
+        return report
+    report["run_id"] = run["id"]
+
+    server = _server_dict(store.get_server(conn, location["server_id"]),
+                          store.output_connection(conn, location["id"]))
+    base_dn = location["base_dn"]
+    skip = report["skipped_subtrees"]
+    # Once, not once per entry: the evaluator is cached, but rebuilding the
+    # whole map for every DN would still be quadratic in the size of the tree.
+    desired = desired_entries(conn, plan_entry, base_dn, evaluator, skip)
+    done = {"created": 0, "updated": 0, "deleted": 0}
+    error = None
+
+    try:
+        if not allow_bulk_delete:
+            _check_delete_guard(report, max_deletes)
+
+        def guard(dn):
+            # Belt and braces over the directory's own permissions: never touch
+            # anything outside this location, or inside one delegated below it.
+            if not store.dn_within(dn, base_dn):
+                raise RuntimeError(f"Refusing to write {dn}: outside {base_dn}")
+            if _under_any(dn, skip):
+                raise RuntimeError(f"Refusing to write {dn}: belongs to a nested location")
+
+        def renew():
+            if not store.renew_lease(conn, run["id"], worker_id, seconds=LEASE_SECONDS):
+                raise RuntimeError(
+                    "Lost the lease on this location — another worker has taken it, "
+                    "so this run stopped rather than writing over it.")
+            conn.commit()
+
+        # A DN whose kind is wrong has to go before the right thing can take
+        # its place.
+        replacements = [u for u in report["update"] if u.get("replaces_kind")]
+        for change in sorted(replacements, key=lambda u: _depth(u["dn"]), reverse=True):
+            guard(change["dn"])
+            ldap.delete_entry(change["dn"], server=server)
+        renew()
+
+        # Containers before what goes inside them.
+        creations = list(report["create"]) + [
+            {"dn": u["dn"], "kind": u["kind"]} for u in replacements]
+        for item in sorted(creations, key=lambda c: _depth(c["dn"])):
+            dn = item["dn"]
+            guard(dn)
+            want = desired[dn]
+            if want["kind"] == CONTAINER:
+                ldap.create_container(dn, base_dn, server=server)
+            elif not want["members"]:
+                continue                        # excluded by the preview already
+            else:
+                ldap.create_group(dn, want["members"], base_dn, server=server)
+            done["created"] += 1
+        renew()
+
+        for change in report["update"]:
+            if change.get("replaces_kind"):
+                continue
+            dn = change["dn"]
+            guard(dn)
+            want = desired[dn]
+            if not want["members"]:
+                continue                        # excluded by the preview already
+            ldap.set_group_members(dn, want["members"], server=server)
+            done["updated"] += 1
+        renew()
+
+        # Contents before their containers.
+        for item in sorted(report["delete"], key=lambda d: _depth(d["dn"]), reverse=True):
+            guard(item["dn"])
+            ldap.delete_entry(item["dn"], server=server)
+            done["deleted"] += 1
+
+        report["applied"] = True
+    except BulkDeleteRefused as e:
+        error = str(e)
+        report["refused"] = error
+    except Exception as e:
+        error = str(e)
+
+    report["error"] = report["error"] or error
+    report["counts"] = done
+    store.complete_run(conn, run["id"], worker_id,
+                       created=done["created"], updated=done["updated"],
+                       deleted=done["deleted"], error=error)
+    conn.commit()
+    return report
+
+
+def apply(conn, location_id=None, ldap=ldap_client, worker_id=None,
+          allow_bulk_delete=False, max_deletes=MAX_DELETES):
+    """
+    Publish every output location, or one of them. Writes.
+
+    A location held by another worker is skipped rather than waited for, and a
+    failure against one does not stop the rest — the report says which is which.
+    """
+    evaluator = Evaluator(conn, ldap=ldap)
+    reports = []
+    for plan_entry in store.publication_plan(conn):
+        for location in plan_entry["locations"]:
+            if location_id is not None and location["id"] != location_id:
+                continue
+            reports.append(apply_location(
+                conn, location, plan_entry, evaluator, ldap=ldap, worker_id=worker_id,
+                max_deletes=max_deletes, allow_bulk_delete=allow_bulk_delete))
+
+    totals = {"created": 0, "updated": 0, "deleted": 0,
+              "skipped": 0, "errors": 0, "refused": 0}
+    for r in reports:
+        counts = r.get("counts") or {}
+        for key in ("created", "updated", "deleted"):
+            totals[key] += counts.get(key, 0)
+        totals["skipped"] += 1 if r.get("skipped") else 0
+        totals["errors"] += 1 if r["error"] and not r.get("refused") else 0
+        totals["refused"] += 1 if r.get("refused") else 0
+
+    return {"locations": reports, "totals": totals,
+            "applied": any(r["applied"] for r in reports)}
 
 
 def preview(conn, location_id=None, ldap=ldap_client):

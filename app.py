@@ -439,6 +439,28 @@ def api_admin_publish_preview():
     return jsonify(publish.preview(conn, location_id=location_id))
 
 
+@app.post("/api/admin/publish")
+def api_admin_publish():
+    """
+    Publish for real. Body: {location_id?, allow_bulk_delete?}
+
+    Each location is leased, so a run started elsewhere is skipped rather than
+    duplicated, and a failure against one does not stop the rest. Deleting
+    implausibly much is refused until asked for a second time — see
+    publish.MAX_DELETES.
+    """
+    _require_admin_request()
+    conn = get_conn()
+    body = request.get_json(force=True, silent=True) or {}
+    result = publish.apply(
+        conn,
+        location_id=body.get("location_id"),
+        allow_bulk_delete=bool(body.get("allow_bulk_delete")),
+    )
+    conn.commit()
+    return jsonify(result)
+
+
 @app.get("/api/admin/output-locations/<int:location_id>/runs")
 def api_admin_run_history(location_id):
     """Recent publishing attempts against one location."""

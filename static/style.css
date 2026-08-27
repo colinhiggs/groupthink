@@ -958,6 +958,13 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
   border: 1px solid color-mix(in srgb, var(--minus) 35%, var(--border));
 }
 
+.publish-btn {
+  border-color: color-mix(in srgb, var(--union) 55%, var(--border));
+  color: var(--union);
+  font-weight: 600;
+}
+.publish-btn:hover:not(:disabled) { border-color: var(--union); }
+
 /* Publishing run status */
 .run-status { border-bottom: none; padding-top: 2px; }
 .run-status .admin-detail { flex: 1 1 auto; }

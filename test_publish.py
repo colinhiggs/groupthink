@@ -274,20 +274,25 @@ class TestEvaluation(Base):
         self.assertEqual(report["expressions_evaluated"], 3)
         self.assertEqual(report["source_groups_read"], 1)
 
-    def test_an_empty_group_is_warned_about(self):
-        # groupOfNames requires at least one member.
+    def test_an_empty_group_is_reported_as_unwritable_not_as_work(self):
+        # groupOfNames requires at least one member, so a run cannot create it.
+        # Counting it as a create would leave the preview permanently reporting
+        # work that every run then declines to do.
         self.expr("nobody", minus(group(ENG), group(ENG)), parent=self.area)
         self.location(self.area)
         r = self.only(self.preview())
         self.assertTrue(any("no members" in w for w in r["warnings"]), r["warnings"])
+        self.assertEqual([c["dn"] for c in r["cannot_write"]], [f"cn=nobody,{BASE}"])
+        self.assertNotIn(f"cn=nobody,{BASE}", [c["dn"] for c in r["create"]])
 
     def test_a_vanished_source_group_does_not_stop_the_run(self):
+        # The expression evaluates to nothing rather than the run failing — but
+        # an empty group still cannot be written, so it is reported that way.
         self.expr("gone", group("cn=deleted,ou=groups,dc=example,dc=com"), parent=self.area)
         self.location(self.area)
         r = self.only(self.preview())
         self.assertIsNone(r["error"])
-        made = [c for c in r["create"] if c["dn"] == f"cn=gone,{BASE}"][0]
-        self.assertEqual(made["member_count"], 0)
+        self.assertEqual([c["dn"] for c in r["cannot_write"]], [f"cn=gone,{BASE}"])
 
 
 class TestReporting(Base):

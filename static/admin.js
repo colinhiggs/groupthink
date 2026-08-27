@@ -408,6 +408,17 @@ function renderPreview(data) {
     return;
   }
 
+  // Publishing is reachable only from a preview, so what is about to happen has
+  // been on screen before it happens.
+  if (t.create || t.update || t.delete) {
+    const bar = el("div", "admin-actions");
+    const go = el("button", "btn btn-small publish-btn", "Apply these changes");
+    go.addEventListener("click", () => applyPublish(data));
+    bar.appendChild(go);
+    bar.appendChild(el("span", "hint", "Writes to the directories listed below."));
+    box.appendChild(bar);
+  }
+
   data.locations.forEach(loc => {
     const block = el("div", "admin-block");
     block.appendChild(el("div", "admin-row",
@@ -438,6 +449,71 @@ function renderPreview(data) {
         `Skips ${loc.skipped_subtrees.length} sub-delegated subtree` +
         `${loc.skipped_subtrees.length === 1 ? "" : "s"}: ${esc(loc.skipped_subtrees.join(", "))}`));
     }
+    block.appendChild(body);
+    box.appendChild(block);
+  });
+}
+
+async function applyPublish(preview, allowBulkDelete = false) {
+  const t = preview.totals;
+  if (!allowBulkDelete && !confirm(
+      `Publish now?\n\n` +
+      `${t.create} to create, ${t.update} to update, ${t.delete} to delete, ` +
+      `across ${preview.locations.length} location(s).\n\n` +
+      "This writes to the directories listed.")) return;
+
+  const btn = document.querySelector(".publish-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const result = await api("POST", "/api/admin/publish",
+                             { allow_bulk_delete: allowBulkDelete });
+    renderApplied(result, preview);
+    loadOverview();
+  } catch (err) {
+    status(err.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderApplied(result, preview) {
+  const box = document.getElementById("preview-result");
+  box.innerHTML = "";
+  const t = result.totals;
+  const tone = t.errors || t.refused ? "admin-status-error" : "";
+  box.appendChild(el("p", `preview-headline ${tone}`,
+    `<strong>Published.</strong> Created ${t.created}, updated ${t.updated}, ` +
+    `deleted ${t.deleted}.` +
+    (t.skipped ? ` ${t.skipped} location(s) were already being written elsewhere.` : "") +
+    (t.errors ? ` ${t.errors} failed.` : "") +
+    (t.refused ? ` ${t.refused} refused as too destructive.` : "")));
+
+  result.locations.forEach(loc => {
+    const block = el("div", "admin-block");
+    block.appendChild(el("div", "admin-row",
+      `<div class="admin-row-main">` +
+      `<span class="admin-name">${esc(loc.label)}</span>` +
+      `<span class="admin-detail">${esc(loc.base_dn)}</span></div>`));
+    const body = el("div", "admin-mirrors");
+    const c = loc.counts || {};
+    if (loc.refused) {
+      body.appendChild(el("p", "admin-status-error", esc(loc.refused)));
+      const force = el("button", "btn btn-small", "Delete them anyway");
+      force.addEventListener("click", () => {
+        if (confirm(`${loc.refused}\n\nGo ahead and delete them?`)) {
+          applyPublish(preview, true);
+        }
+      });
+      body.appendChild(force);
+    } else if (loc.skipped) {
+      body.appendChild(el("p", "admin-empty", esc(loc.skipped)));
+    } else if (loc.error) {
+      body.appendChild(el("p", "admin-status-error", esc(loc.error)));
+    } else {
+      body.appendChild(el("p", "admin-empty",
+        `Created ${c.created || 0}, updated ${c.updated || 0}, deleted ${c.deleted || 0}.`));
+    }
+    loc.warnings.forEach(w => body.appendChild(el("p", "preview-warning", esc(w))));
     block.appendChild(body);
     box.appendChild(block);
   });
