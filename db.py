@@ -190,6 +190,37 @@ def migrate(conn):
             "dropped_output_branches": dropped_outputs, "renamed_roots": renamed}
 
 
+def _ensure_column(conn, table, column, declaration):
+    """Add a column to an existing table if it is not already there."""
+    existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if column in existing:
+        return False
+    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+    return True
+
+
+def apply_additive_migrations(conn):
+    """
+    Columns added to tables that already exist.
+
+    schema.sql uses CREATE TABLE IF NOT EXISTS, which does nothing at all to a
+    table that is already there — so a new column in the file never reaches an
+    existing database. These run after it and add what is missing. Only
+    additive changes belong here; anything that drops or reshapes a table needs
+    the rebuild in migrate().
+    """
+    added = []
+    for table, column, declaration in (
+        ("output_location", "bind_dn", "TEXT"),
+        ("output_location", "bind_password_env", "TEXT"),
+    ):
+        if _ensure_column(conn, table, column, declaration):
+            added.append(f"{table}.{column}")
+    if added:
+        conn.commit()
+    return added
+
+
 def bootstrap(database=None):
     """Create the database file and schema if needed. Called at app startup."""
     if database is None:
@@ -208,6 +239,11 @@ def bootstrap(database=None):
     try:
         summary = migrate(conn)
         init_db(conn)
+        added = apply_additive_migrations(conn)
+        if added and summary is None:
+            summary = {"added_columns": added}
+        elif added:
+            summary["added_columns"] = added
         return summary
     finally:
         conn.close()

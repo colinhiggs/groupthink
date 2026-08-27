@@ -133,10 +133,22 @@ CREATE TABLE IF NOT EXISTS output_location (
     base_dn      TEXT    NOT NULL,
     base_dn_key  TEXT    NOT NULL,
     label        TEXT    NOT NULL,
+
+    -- The identity that writes here, when it differs from the server's own.
+    -- Reading source groups and writing evaluated ones are different jobs with
+    -- different risk: the writer is expected to be an account the directory
+    -- admin has given write access to one delegated branch and nothing else.
+    -- Naming it per location keeps that credential next to what it writes to.
+    -- NULL bind_dn means fall back to the server's credentials entirely.
+    bind_dn            TEXT,
+    bind_password_env  TEXT,
+
     created_at   TEXT    NOT NULL DEFAULT (datetime('now')),
 
-    -- One destination cannot be claimed twice, by the same folder or another:
-    -- two folders writing to one base DN would fight over its contents.
+    -- One destination cannot be claimed twice: two locations writing the same
+    -- base DN would fight over its contents. Nesting one location inside
+    -- another is fine and deliberate — that is sub-delegation, and a
+    -- reconciliation pass skips any subtree that is itself delegated.
     UNIQUE (server_id, base_dn_key)
 );
 

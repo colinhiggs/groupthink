@@ -1,0 +1,320 @@
+"""
+Working out what publishing would do — and, for now, only that.
+
+A publishing run turns saved expressions into real groups with fully evaluated
+memberships, written under an output location's base DN with the same names and
+the same hierarchy as the published set tree. This module computes the plan and
+the difference from what is already there. **Nothing here writes to a
+directory.** The write side is deliberately absent until the plan can be read
+and trusted first.
+
+The shape of a run, per output location:
+
+  1. store.publication_plan() says which folder anchors the location and which
+     expressions it covers — the deepest anchor wins, so an expression belongs
+     to exactly one location per chain.
+
+  2. Expressions are evaluated in dependency order, so a shared sub-expression
+     is computed once rather than re-walked for every reference to it. Source
+     group membership is read through a per-run cache, which also gives the
+     whole run one consistent snapshot of the directory.
+
+  3. The desired entries are derived: a container per folder, a group per
+     expression, at DNs mirroring the tree.
+
+  4. The current entries are read back and compared.
+
+Two things are deliberately excluded from a location's view. Subtrees belonging
+to a *nested* output location are skipped entirely — that is sub-delegation, and
+they are written by their own runs. And evaluation uses a system identity rather
+than the caller's, because a published group reflects the expression as defined,
+not as whoever pressed the button happens to see it.
+"""
+
+import config
+import ldap_client
+import set_expr
+import store
+
+# Members are counted rather than listed in a report, with a handful shown so a
+# reader can sanity-check it. Whole membership lists would be unreadable and,
+# for a large group, a lot of data to move for no benefit.
+SAMPLE_MEMBERS = 5
+
+CONTAINER = ldap_client.CONTAINER
+GROUP = ldap_client.GROUP
+
+
+def system_principal():
+    """
+    The identity a publishing run evaluates as.
+
+    Full rights, deliberately: what a group contains is a property of the
+    expression, not of whoever triggered the run. Making it depend on the
+    caller would mean two administrators publishing different memberships from
+    the same definition.
+    """
+    return store.Principal.create("system:publisher", [config.current().admin_group])
+
+
+def escape_rdn_value(value):
+    """Escape an RDN value per RFC 4514, so a name with a comma cannot alter a DN."""
+    out = []
+    for i, ch in enumerate(str(value)):
+        if ch in '\\,+"<>;=':
+            out.append("\\" + ch)
+        elif ch == "\x00":
+            out.append("\\00")
+        elif ch == " " and (i == 0 or i == len(str(value)) - 1):
+            out.append("\\ ")
+        elif ch == "#" and i == 0:
+            out.append("\\#")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def child_dn(name, parent_dn, attr):
+    return f"{attr}={escape_rdn_value(name)},{parent_dn}"
+
+
+# ---------------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------------
+
+class Evaluator:
+    """
+    Evaluates saved expressions, once each, against one snapshot of the sources.
+
+    Two caches, for different reasons. Source group membership is cached because
+    reading it is the expensive part and because a run wants a consistent view —
+    a group that changes half way through would otherwise produce a plan that
+    was never true at any single moment. Expression results are cached because
+    references are common, and without it a widely-referenced expression is
+    recomputed once per reference.
+    """
+
+    def __init__(self, conn, principal=None, ldap=ldap_client):
+        self.conn = conn
+        self.principal = principal or system_principal()
+        self.ldap = ldap
+        self._groups = {}
+        self._results = {}
+        self._resolve = store.resolver_for(conn, self.principal)
+        self.source_reads = 0
+
+    def group_members(self, dn):
+        if dn not in self._groups:
+            self.source_reads += 1
+            try:
+                self._groups[dn] = set(self.ldap.group_members(dn))
+            except KeyError:
+                # A source group that has gone away: report it as empty rather
+                # than failing the run, and let the caller warn about it.
+                self._groups[dn] = set()
+        return self._groups[dn]
+
+    def members_of(self, node_id):
+        """The evaluated membership of one saved expression."""
+        if node_id in self._results:
+            return self._results[node_id]
+
+        # Depth first through the reference graph, so every dependency is in
+        # the cache before this expression asks for it.
+        for dependency in store.dependencies_closure(self.conn, node_id):
+            if dependency not in self._results:
+                self._evaluate(dependency)
+        return self._evaluate(node_id)
+
+    def _evaluate(self, node_id):
+        if node_id in self._results:
+            return self._results[node_id]
+        expr = store.node_expression(self.conn, self.principal, node_id)
+        if expr is None:
+            self._results[node_id] = set()
+            return self._results[node_id]
+        # Seed with a placeholder so a cycle that somehow reached the database
+        # cannot loop here; store.py refuses to save one.
+        self._results[node_id] = set()
+        result = set_expr.evaluate(expr, self.group_members, self._resolve,
+                                   ref_members=self._results.get)
+        self._results[node_id] = result
+        return result
+
+
+# ---------------------------------------------------------------------------
+# Desired state
+# ---------------------------------------------------------------------------
+
+def desired_entries(conn, plan_entry, base_dn, evaluator, skip_prefixes=()):
+    """
+    What a location's subtree should contain: {dn: {"kind", "members", "node_id"}}.
+
+    Folders become containers and expressions become groups, at DNs mirroring
+    the tree beneath the anchor. The anchor folder itself is the base DN — it is
+    not repeated inside it.
+    """
+    anchor = plan_entry["node"]
+    anchor_path_len = len(store.node_path_names(conn, anchor))
+    entries = {base_dn: {"kind": CONTAINER, "members": set(), "node_id": anchor["id"]}}
+
+    for node in plan_entry["covered"]:
+        names = store.node_path_names(conn, node)[anchor_path_len:]
+        dn = base_dn
+        for name in names[:-1]:
+            dn = child_dn(name, dn, "ou")
+        leaf = names[-1]
+        if node["kind"] == store.FOLDER:
+            dn = child_dn(leaf, dn, "ou")
+            entries[dn] = {"kind": CONTAINER, "members": set(), "node_id": node["id"]}
+        else:
+            dn = child_dn(leaf, dn, "cn")
+            entries[dn] = {"kind": GROUP, "node_id": node["id"],
+                           "members": evaluator.members_of(node["id"])}
+
+    if skip_prefixes:
+        entries = {dn: e for dn, e in entries.items()
+                   if not _under_any(dn, skip_prefixes)}
+    return entries
+
+
+def _under_any(dn, prefixes):
+    return any(store.dn_within(dn, prefix) for prefix in prefixes)
+
+
+# ---------------------------------------------------------------------------
+# The dry run
+# ---------------------------------------------------------------------------
+
+def preview_location(conn, location, plan_entry, evaluator, ldap=ldap_client):
+    """
+    What one output location's next run would change. Reads only.
+    """
+    info = store.output_connection(conn, location["id"])
+    base_dn = location["base_dn"]
+    # Nested locations are sub-delegated: their subtrees belong to their own
+    # runs, and treating their entries as unrecognised would delete them.
+    children = store.locations_within(conn, location["id"])
+    skip = [c["base_dn"] for c in children]
+
+    report = {
+        "location_id": location["id"],
+        "label": location["label"],
+        "base_dn": base_dn,
+        "server_name": None,
+        "writes_as": info["bind_dn"],
+        "writes_as_identity": info["identity"],
+        "anchor_path": store.node_path_names(conn, plan_entry["node"]),
+        "skipped_subtrees": skip,
+        "create": [], "update": [], "delete": [],
+        "unchanged": 0,
+        "warnings": [],
+        "error": None,
+    }
+
+    try:
+        server = store.get_server(conn, location["server_id"])
+        report["server_name"] = server["name"]
+        desired = desired_entries(conn, plan_entry, base_dn, evaluator, skip)
+    except Exception as e:                       # evaluation or lookup failure
+        report["error"] = str(e)
+        return report
+
+    if info["bind_password_env"] and not _env_set(info["bind_password_env"]):
+        report["warnings"].append(
+            f"{info['bind_password_env']} is not set, so the run would not be able to bind.")
+
+    try:
+        current = ldap.read_output_subtree(base_dn, server=_server_dict(server, info))
+    except Exception as e:
+        report["error"] = f"Could not read the target: {e}"
+        return report
+    current = {dn: e for dn, e in current.items() if not _under_any(dn, skip)}
+
+    for dn, want in sorted(desired.items()):
+        have = current.get(dn)
+        if have is None:
+            report["create"].append(_entry_summary(dn, want))
+        elif have["kind"] != want["kind"]:
+            report["warnings"].append(
+                f"{dn} exists as a {have['kind']} but should be a {want['kind']}; "
+                "a run would have to replace it.")
+            report["update"].append({"dn": dn, "kind": want["kind"],
+                                     "add": [], "remove": [], "replaces_kind": have["kind"]})
+        elif want["kind"] == GROUP and have["members"] != want["members"]:
+            added = sorted(want["members"] - have["members"])
+            removed = sorted(have["members"] - want["members"])
+            report["update"].append({
+                "dn": dn, "kind": GROUP,
+                "add_count": len(added), "remove_count": len(removed),
+                "add": added[:SAMPLE_MEMBERS], "remove": removed[:SAMPLE_MEMBERS],
+            })
+        else:
+            report["unchanged"] += 1
+
+        if want["kind"] == GROUP and not want["members"]:
+            report["warnings"].append(
+                f"{dn} would have no members. A standard groupOfNames requires at "
+                "least one, so this needs a placeholder or a different objectClass.")
+
+    for dn in sorted(current):
+        if dn not in desired:
+            report["delete"].append(_entry_summary(dn, current[dn]))
+
+    return report
+
+
+def _entry_summary(dn, entry):
+    summary = {"dn": dn, "kind": entry["kind"]}
+    if entry["kind"] == GROUP:
+        members = sorted(entry.get("members") or ())
+        summary["member_count"] = len(members)
+        summary["members"] = members[:SAMPLE_MEMBERS]
+    return summary
+
+
+def _server_dict(server, info):
+    return {"uri": server["uri"], "bind_dn": info["bind_dn"],
+            "bind_password_env": info["bind_password_env"],
+            "start_tls": server["start_tls"]}
+
+
+def _env_set(name):
+    import os
+    return bool(os.environ.get(name))
+
+
+def preview(conn, location_id=None, ldap=ldap_client):
+    """
+    A dry run over every output location, or one of them.
+
+    Returns one report per location plus a summary. Nothing is written, and a
+    failure against one location does not stop the others — a directory being
+    unreachable is exactly the sort of thing a preview exists to surface.
+    """
+    evaluator = Evaluator(conn, ldap=ldap)
+    reports = []
+    for plan_entry in store.publication_plan(conn):
+        for location in plan_entry["locations"]:
+            if location_id is not None and location["id"] != location_id:
+                continue
+            reports.append(preview_location(conn, location, plan_entry, evaluator, ldap))
+
+    totals = {"create": 0, "update": 0, "delete": 0, "unchanged": 0,
+              "warnings": 0, "errors": 0}
+    for r in reports:
+        for key in ("create", "update", "delete"):
+            totals[key] += len(r[key])
+        totals["unchanged"] += r["unchanged"]
+        totals["warnings"] += len(r["warnings"])
+        totals["errors"] += 1 if r["error"] else 0
+
+    return {
+        "locations": reports,
+        "totals": totals,
+        "expressions_evaluated": len(evaluator._results),
+        "source_groups_read": evaluator.source_reads,
+        # Said plainly, because a report that looks like a result is a good way
+        # to believe something has been published when it has not.
+        "applied": False,
+    }

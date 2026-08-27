@@ -442,6 +442,60 @@ def group_exists(dn):
         return False
 
 
+# ---------------------------------------------------------------------------
+# Output directories
+# ---------------------------------------------------------------------------
+#
+# What a publishing run reads back in order to work out what has to change.
+# Against the mock directory this is a plain dictionary, which starts empty —
+# so a first dry run correctly reports that everything would be created, and a
+# test can seed it to exercise updates and deletions.
+
+CONTAINER = "container"
+GROUP = "group"
+
+_MOCK_OUTPUT = {}
+
+
+def mock_output_reset(entries=None):
+    """Replace the mock output directory. For tests and demonstration only."""
+    _MOCK_OUTPUT.clear()
+    for dn, entry in (entries or {}).items():
+        _MOCK_OUTPUT[dn] = {"kind": entry["kind"], "members": set(entry.get("members") or ())}
+
+
+def read_output_subtree(base_dn, server=None):
+    """
+    Everything under `base_dn`, as {dn: {"kind", "members"}}.
+
+    Includes the base itself when it exists, because a run has to know whether
+    it needs creating. Returns an empty mapping when the base is absent, which
+    is the normal state before anything has been published.
+    """
+    if USE_MOCK:
+        return {dn: {"kind": e["kind"], "members": set(e["members"])}
+                for dn, e in _MOCK_OUTPUT.items() if _dn_under(dn, base_dn)}
+
+    from ldap3 import SUBTREE
+
+    conn = _connection_for(server)
+    group_filter = os.environ.get("LDAP_GROUP_FILTER", "(objectClass=groupOfNames)")
+    container_filter = os.environ.get(
+        "LDAP_CONTAINER_FILTER", "(|(objectClass=organizationalUnit)(objectClass=container))")
+    out = {}
+    conn.search(search_base=base_dn, search_filter=container_filter,
+                search_scope=SUBTREE, attributes=["ou", "cn"])
+    for entry in conn.entries:
+        out[entry.entry_dn] = {"kind": CONTAINER, "members": set()}
+    conn.search(search_base=base_dn, search_filter=group_filter,
+                search_scope=SUBTREE, attributes=["cn", "member"])
+    for entry in conn.entries:
+        members = set(entry.member.values) if "member" in entry else set()
+        out[entry.entry_dn] = {"kind": GROUP, "members": members}
+    conn.unbind()
+    return out
+
+
 def group_display(dn, server=None):
     """Name and member count for one group DN, or None if it is gone."""
     if USE_MOCK:

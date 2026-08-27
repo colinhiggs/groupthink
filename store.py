@@ -301,8 +301,15 @@ def delete_source_branch(conn, principal, branch_id):
 # independent destination — two locations on one folder is how the same groups
 # reach two directories.
 
-def add_output_location(conn, principal, node_id, server_id, base_dn, label):
-    """Send a folder's contents to a place in a directory. Administrative."""
+def add_output_location(conn, principal, node_id, server_id, base_dn, label,
+                        bind_dn=None, bind_password_env=None):
+    """
+    Send a folder's contents to a place in a directory. Administrative.
+
+    bind_dn names the identity that writes here, when it should differ from the
+    server's own — the expected arrangement being an account the directory
+    admin has given write access to one delegated branch and nothing else.
+    """
     _require_admin(principal, "add an output location")
     node = get_node(conn, node_id)
     if node["kind"] != FOLDER:
@@ -310,10 +317,57 @@ def add_output_location(conn, principal, node_id, server_id, base_dn, label):
                        "expression is written inside whichever folder covers it")
     get_server(conn, server_id)
     cur = _guard_integrity(lambda: conn.execute(
-        """INSERT INTO output_location (node_id, server_id, base_dn, base_dn_key, label)
-           VALUES (?, ?, ?, ?, ?)""",
-        (node_id, server_id, base_dn, _norm(base_dn), label)))
+        """INSERT INTO output_location
+               (node_id, server_id, base_dn, base_dn_key, label, bind_dn, bind_password_env)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (node_id, server_id, base_dn, _norm(base_dn), label,
+         bind_dn or None, bind_password_env or None)))
     return cur.lastrowid
+
+
+def output_connection(conn, location_id):
+    """
+    How to connect in order to write to a location.
+
+    The location's own credentials replace the server's in full rather than
+    field by field: a half-inherited identity — this location's DN with the
+    server's password — is not something anyone means, and would fail in a way
+    that looks like a directory problem rather than a configuration one.
+    """
+    location = get_output_location(conn, location_id)
+    server = get_server(conn, location["server_id"])
+    if location["bind_dn"]:
+        bind_dn = location["bind_dn"]
+        password_env = location["bind_password_env"]
+        identity = "location"
+    else:
+        bind_dn = server["bind_dn"]
+        password_env = server["bind_password_env"]
+        identity = "server"
+    return {
+        "uri": server["uri"],
+        "start_tls": server["start_tls"],
+        "bind_dn": bind_dn,
+        "bind_password_env": password_env,
+        "identity": identity,
+        "base_dn": location["base_dn"],
+    }
+
+
+def locations_within(conn, location_id):
+    """
+    Other output locations nested inside this one, on the same server.
+
+    Nesting is deliberate: it is how a delegated branch is sub-delegated. A
+    reconciliation pass over this location must skip these subtrees entirely —
+    they are written by their own passes, and treating their entries as
+    unrecognised would delete another location's work.
+    """
+    location = get_output_location(conn, location_id)
+    return [row for row in _rows(
+        conn, "SELECT * FROM output_location WHERE server_id = ? AND id <> ? ORDER BY base_dn",
+        (location["server_id"], location_id))
+        if dn_within(row["base_dn"], location["base_dn"])]
 
 
 def get_output_location(conn, location_id):
@@ -330,11 +384,23 @@ def list_output_locations(conn, node_id=None):
                  (node_id,))
 
 
-def update_output_location(conn, principal, location_id, label):
+def update_output_location(conn, principal, location_id, label=_UNSET,
+                           bind_dn=_UNSET, bind_password_env=_UNSET):
+    """Change a location's label or the identity that writes to it."""
     _require_admin(principal, "change an output location")
     get_output_location(conn, location_id)
+    sets, args = [], []
+    for column, value in (("label", label), ("bind_dn", bind_dn),
+                          ("bind_password_env", bind_password_env)):
+        if value is _UNSET:
+            continue
+        sets.append(f"{column} = ?")
+        args.append(value or None if column != "label" else value)
+    if not sets:
+        return
+    args.append(location_id)
     _guard_integrity(lambda: conn.execute(
-        "UPDATE output_location SET label = ? WHERE id = ?", (label, location_id)))
+        f"UPDATE output_location SET {', '.join(sets)} WHERE id = ?", args))
 
 
 def delete_output_location(conn, principal, location_id):

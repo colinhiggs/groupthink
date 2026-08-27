@@ -958,6 +958,36 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
   border: 1px solid color-mix(in srgb, var(--minus) 35%, var(--border));
 }
 
+/* Dry run report */
+.admin-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.preview-result { margin-bottom: 16px; }
+.preview-headline {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text);
+  background: var(--panel-bg-raised);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--intersect);
+  border-radius: 6px;
+}
+.preview-warning {
+  margin: 0 0 8px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--intersect);
+}
+.preview-dn {
+  flex: 1 1 auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.preview-create .preview-dn { color: var(--union); }
+.preview-update .preview-dn { color: var(--intersect); }
+.preview-delete .preview-dn { color: var(--minus); }
+
 /* Permissions panel */
 .perms-btn {
   background: none; border: none; color: var(--muted); cursor: pointer;

@@ -71,10 +71,10 @@ class Base(unittest.TestCase):
         self.assertEqual(r.status_code, 201, r.get_json())
         return r.get_json()["id"]
 
-    def add_location(self, node_id, base_dn, label="dest", server_id=None):
+    def add_location(self, node_id, base_dn, label="dest", server_id=None, **kw):
         return self.client.post("/api/admin/output-locations", json={
             "node_id": node_id, "server_id": server_id or self.server_id(),
-            "base_dn": base_dn, "label": label})
+            "base_dn": base_dn, "label": label, **kw})
 
     def as_bob(self):
         self.client.post("/auth/logout")
@@ -292,6 +292,125 @@ class TestOutputLocations(Base):
             "node_id": self.area, "server_id": self.server_id()}).status_code, 400)
         self.assertEqual(self.client.post("/api/admin/output-locations", json={
             "label": "l", "base_dn": "ou=x"}).status_code, 400)
+
+
+class TestWriteCredentials(Base):
+    """Reading source groups and writing evaluated ones are different jobs, so a
+    location can name its own identity."""
+
+    def setUp(self):
+        super().setUp()
+        self.area = self.folder("area")
+
+    def location(self):
+        return self.overview()["publications"][0]["locations"][0]
+
+    def test_a_location_falls_back_to_the_servers_identity(self):
+        self.client.put(f"/api/admin/servers/{self.server_id()}",
+                        json={"bind_dn": "cn=reader", "bind_password_env": "READER_PW"})
+        self.add_location(self.area, "ou=out,dc=example,dc=com")
+        loc = self.location()
+        self.assertIsNone(loc["bind_dn"])
+        self.assertEqual(loc["writes_as"], "cn=reader")
+        self.assertEqual(loc["writes_as_identity"], "server")
+
+    def test_a_location_can_name_its_own_writer(self):
+        self.client.put(f"/api/admin/servers/{self.server_id()}",
+                        json={"bind_dn": "cn=reader", "bind_password_env": "READER_PW"})
+        self.add_location(self.area, "ou=out,dc=example,dc=com",
+                          bind_dn="cn=writer", bind_password_env="WRITER_PW")
+        loc = self.location()
+        self.assertEqual(loc["writes_as"], "cn=writer")
+        self.assertEqual(loc["writes_as_identity"], "location")
+
+    def test_credentials_replace_the_servers_rather_than_merging(self):
+        # A half-inherited identity — this DN with the server's password — is
+        # not something anyone means.
+        import db, store
+        self.client.put(f"/api/admin/servers/{self.server_id()}",
+                        json={"bind_dn": "cn=reader", "bind_password_env": "READER_PW"})
+        self.add_location(self.area, "ou=out,dc=example,dc=com", bind_dn="cn=writer")
+        conn = db.connect()
+        info = store.output_connection(conn, self.location()["id"])
+        conn.close()
+        self.assertEqual(info["bind_dn"], "cn=writer")
+        self.assertIsNone(info["bind_password_env"], "the server's password must not be inherited")
+
+    def test_password_presence_is_reported_but_never_the_value(self):
+        os.environ.pop("WRITER_PW", None)
+        self.add_location(self.area, "ou=out,dc=example,dc=com",
+                          bind_dn="cn=writer", bind_password_env="WRITER_PW")
+        self.assertFalse(self.location()["bind_password_env_set"])
+
+        os.environ["WRITER_PW"] = "s3cret"
+        try:
+            self.assertTrue(self.location()["bind_password_env_set"])
+            self.assertNotIn("s3cret",
+                             self.client.get("/api/admin/overview").get_data(as_text=True))
+        finally:
+            os.environ.pop("WRITER_PW", None)
+
+    def test_the_writer_can_be_changed_and_handed_back(self):
+        loc = self.add_location(self.area, "ou=out,dc=example,dc=com",
+                                bind_dn="cn=writer").get_json()["id"]
+        self.client.put(f"/api/admin/output-locations/{loc}", json={"bind_dn": "cn=other"})
+        self.assertEqual(self.location()["writes_as"], "cn=other")
+        # Clearing it hands writing back to the server's own credentials.
+        self.client.put(f"/api/admin/output-locations/{loc}", json={"bind_dn": ""})
+        self.assertEqual(self.location()["writes_as_identity"], "server")
+
+    def test_relabelling_leaves_the_writer_alone(self):
+        loc = self.add_location(self.area, "ou=out,dc=example,dc=com",
+                                bind_dn="cn=writer").get_json()["id"]
+        self.client.put(f"/api/admin/output-locations/{loc}", json={"label": "Renamed"})
+        self.assertEqual(self.location()["label"], "Renamed")
+        self.assertEqual(self.location()["writes_as"], "cn=writer")
+
+
+class TestNestedDelegation(Base):
+    """Nesting one location inside another is sub-delegation, not a clash: a
+    pass over the parent skips subtrees that are delegated to their own."""
+
+    def setUp(self):
+        super().setUp()
+        self.area = self.folder("area")
+        self.team = self.folder("team", parent=self.area)
+        self.expression("one", parent=self.area)
+        self.expression("two", parent=self.team)
+
+    def test_nesting_is_allowed(self):
+        self.assertEqual(self.add_location(self.area, "ou=setbuilder,dc=example,dc=com",
+                                           "Root").status_code, 201)
+        self.assertEqual(self.add_location(self.team, "ou=teams,ou=setbuilder,dc=example,dc=com",
+                                           "Teams").status_code, 201)
+
+    def test_the_parent_reports_what_is_delegated_beneath_it(self):
+        self.add_location(self.area, "ou=setbuilder,dc=example,dc=com", "Root")
+        self.add_location(self.team, "ou=teams,ou=setbuilder,dc=example,dc=com", "Teams")
+        plan = {p["path"][-1]: p for p in self.overview()["publications"]}
+        root = plan["area"]["locations"][0]
+        self.assertEqual([c["label"] for c in root["delegated_children"]], ["Teams"])
+        # The nested one has nothing beneath it.
+        self.assertEqual(plan["team"]["locations"][0]["delegated_children"], [])
+
+    def test_siblings_are_not_reported_as_nested(self):
+        self.add_location(self.area, "ou=a,dc=example,dc=com", "A")
+        self.add_location(self.team, "ou=b,dc=example,dc=com", "B")
+        for pub in self.overview()["publications"]:
+            self.assertEqual(pub["locations"][0]["delegated_children"], [])
+
+    def test_the_same_base_dn_still_cannot_be_claimed_twice(self):
+        self.add_location(self.area, "ou=same,dc=example,dc=com")
+        self.assertEqual(self.add_location(self.team, "ou=same,dc=example,dc=com").status_code, 409)
+
+    def test_nesting_across_servers_is_not_nesting(self):
+        other = self.add_server(name="other", uri="ldaps://other.example.com").get_json()["id"]
+        self.add_location(self.area, "ou=setbuilder,dc=example,dc=com", "Root")
+        self.add_location(self.team, "ou=teams,ou=setbuilder,dc=example,dc=com", "Elsewhere",
+                          server_id=other)
+        plan = {p["path"][-1]: p for p in self.overview()["publications"]}
+        # Same DN shape, different directory — nothing is delegated.
+        self.assertEqual(plan["area"]["locations"][0]["delegated_children"], [])
 
 
 class TestPublicationPlanDirectly(unittest.TestCase):

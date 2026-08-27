@@ -9,6 +9,7 @@ import auth
 import config
 import db
 import ldap_client
+import publish
 import set_expr
 import store
 
@@ -237,6 +238,33 @@ def _server_json(row):
     }
 
 
+def _location_json(conn, loc, server_names):
+    """
+    One output location, including which identity writes to it.
+
+    Reports the environment variable's *name* and whether it is set, never its
+    value — the same rule as for a server's own credentials.
+    """
+    conn_info = store.output_connection(conn, loc["id"])
+    return {
+        "id": loc["id"], "label": loc["label"], "base_dn": loc["base_dn"],
+        "server_id": loc["server_id"],
+        "server_name": server_names.get(loc["server_id"], ""),
+        "bind_dn": loc["bind_dn"],
+        "bind_password_env": loc["bind_password_env"],
+        # Which credentials would actually be used, and whether they are usable.
+        "writes_as": conn_info["bind_dn"],
+        "writes_as_identity": conn_info["identity"],
+        "bind_password_env_set": bool(conn_info["bind_password_env"]
+                                      and os.environ.get(conn_info["bind_password_env"])),
+        # Nested locations are sub-delegations: a pass over this one skips them.
+        "delegated_children": [
+            {"id": c["id"], "label": c["label"], "base_dn": c["base_dn"]}
+            for c in store.locations_within(conn, loc["id"])
+        ],
+    }
+
+
 @app.get("/api/admin/overview")
 def api_admin_overview():
     """Everything the admin page shows, in one request."""
@@ -265,10 +293,7 @@ def api_admin_overview():
             "node_id": node["id"],
             "name": node["name"],
             "path": store.node_path_names(conn, node),
-            "locations": [{"id": loc["id"], "label": loc["label"], "base_dn": loc["base_dn"],
-                           "server_id": loc["server_id"],
-                           "server_name": server_names.get(loc["server_id"], "")}
-                          for loc in entry["locations"]],
+            "locations": [_location_json(conn, loc, server_names) for loc in entry["locations"]],
             "expression_count": len(entry["expressions"]),
             "folder_count": len(entry["covered"]) - len(entry["expressions"]),
         })
@@ -385,6 +410,21 @@ def api_admin_delete_source_branch(branch_id):
     return jsonify({"ok": True})
 
 
+@app.get("/api/admin/publish/preview")
+def api_admin_publish_preview():
+    """
+    A dry run: what a publishing run would change, without changing it.
+
+    `location_id` narrows it to one location. Reads every source group involved,
+    so it is not cheap — but it is the only way to see the consequences of a
+    change to an expression before a directory feels them.
+    """
+    _require_admin_request()
+    conn = get_conn()
+    location_id = request.args.get("location_id", type=int)
+    return jsonify(publish.preview(conn, location_id=location_id))
+
+
 @app.post("/api/admin/output-locations")
 def api_admin_add_output_location():
     """
@@ -406,17 +446,27 @@ def api_admin_add_output_location():
 
     location_id = store.add_output_location(
         conn, principal, body["node_id"], body["server_id"],
-        body["base_dn"].strip(), body["label"].strip())
+        body["base_dn"].strip(), body["label"].strip(),
+        bind_dn=(body.get("bind_dn") or "").strip() or None,
+        bind_password_env=(body.get("bind_password_env") or "").strip() or None)
     conn.commit()
     return jsonify({"id": location_id}), 201
 
 
 @app.put("/api/admin/output-locations/<int:location_id>")
 def api_admin_update_output_location(location_id):
+    """Body: {label?, bind_dn?, bind_password_env?} — an empty bind_dn hands
+    writing back to the server's own credentials."""
     principal = _require_admin_request()
     conn = get_conn()
     body = request.get_json(force=True, silent=True) or {}
-    store.update_output_location(conn, principal, location_id, (body.get("label") or "").strip())
+    kwargs = {}
+    if "label" in body:
+        kwargs["label"] = (body["label"] or "").strip()
+    for key in ("bind_dn", "bind_password_env"):
+        if key in body:
+            kwargs[key] = (body[key] or "").strip() or None
+    store.update_output_location(conn, principal, location_id, **kwargs)
     conn.commit()
     return jsonify({"ok": True})
 

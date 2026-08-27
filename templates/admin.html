@@ -80,6 +80,12 @@
       Where a folder inside another has its own locations, the deeper one takes over
       its subtree — so every group is written to exactly one place per chain.
     </p>
+    <div class="admin-actions">
+      <button id="preview-btn" class="btn btn-small">Preview what publishing would change</button>
+      <span class="hint">Reads every source group involved. Writes nothing.</span>
+    </div>
+    <div id="preview-result" class="preview-result" hidden></div>
+
     <div id="output-list" class="admin-list"><p class="muted">Loading…</p></div>
 
     <details class="admin-add">
@@ -88,9 +94,16 @@
         <label>Folder <select name="node_id" required></select></label>
         <label>Server <select name="server_id" required></select></label>
         <label>Label <input name="label" required placeholder="Production directory"></label>
-        <label>Base DN <input name="base_dn" required placeholder="ou=sets,dc=example,dc=com"></label>
+        <label>Base DN <input name="base_dn" required placeholder="ou=setbuilder,dc=example,dc=com"></label>
+        <label>Write as <input name="bind_dn" placeholder="blank to use the server's own identity"></label>
+        <label>Password env var <input name="bind_password_env" placeholder="SETS_WRITE_PASSWORD"></label>
         <button class="btn btn-small" type="submit">Add output location</button>
       </form>
+      <p class="hint admin-lead">
+        The writer is expected to be an account your directory admin has given write
+        access to this branch and nothing else, so a wrong base DN is refused by the
+        directory rather than acted on.
+      </p>
     </details>
 
     <div id="unpublished" class="admin-unpublished" hidden></div>

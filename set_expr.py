@@ -169,22 +169,32 @@ def compile_filter(node, resolve_ref=None, _open=()):
     raise ExprError(f"Unknown op: {op}")
 
 
-def evaluate(node, member_fetcher, resolve_ref=None, _open=()):
+def evaluate(node, member_fetcher, resolve_ref=None, _open=(), ref_members=None):
     """
     Recursively compute the real set of member DNs for a tree node.
 
     member_fetcher(dn) -> set[str] must be supplied by the caller (it's the
     thing that actually talks to LDAP). resolve_ref(node_id) -> tree supplies
     the body of a referenced expression.
+
+    ref_members(node_id) -> set[str] | None is an optional shortcut for a
+    reference whose membership is already known. Without it a shared
+    sub-expression is re-walked once per reference to it; a publishing run
+    evaluates in dependency order and uses this to compute each one once.
     """
     kind = node.get("type")
 
     if kind == "ref":
-        _require_resolver(resolve_ref, node)
         node_id = node["node_id"]
+        if ref_members is not None:
+            known = ref_members(node_id)
+            if known is not None:
+                return set(known)
+        _require_resolver(resolve_ref, node)
         if node_id in _open:
             raise CircularReference(f"Expression {node_id} ends up referencing itself")
-        return evaluate(resolve_ref(node_id), member_fetcher, resolve_ref, _open + (node_id,))
+        return evaluate(resolve_ref(node_id), member_fetcher, resolve_ref,
+                        _open + (node_id,), ref_members)
 
     if kind == "group":
         return set(member_fetcher(node["dn"]))
@@ -197,7 +207,7 @@ def evaluate(node, member_fetcher, resolve_ref=None, _open=()):
     if len(children) < 2:
         raise ExprError(f"'{op}' needs at least 2 children")
 
-    sets = [evaluate(c, member_fetcher, resolve_ref, _open) for c in children]
+    sets = [evaluate(c, member_fetcher, resolve_ref, _open, ref_members) for c in children]
 
     if op == "union":
         result = set()

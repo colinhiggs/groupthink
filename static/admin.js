@@ -12,6 +12,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("server-form").addEventListener("submit", addServer);
   document.getElementById("source-form").addEventListener("submit", addSourceBranch);
   document.getElementById("output-form").addEventListener("submit", addOutputBranch);
+  document.getElementById("preview-btn").addEventListener("click", runPreview);
   loadOverview();
 });
 
@@ -248,6 +249,40 @@ function renderOutputs() {
       const lr = el("div", "admin-grant-row",
         `<span>${esc(loc.label)}</span>` +
         `<span class="admin-detail">${esc(loc.base_dn)} on ${esc(loc.server_name)}</span>`);
+
+      // Which identity writes here, and whether its password is available \u2014 a
+      // missing one is a misconfiguration worth seeing now rather than when a
+      // publish fails. An anonymous bind has no password to be missing, so it
+      // gets a plain statement rather than a warning.
+      const via = loc.writes_as_identity === "server" ? " (server)" : "";
+      let tone = "", note = "", why = "";
+      if (!loc.writes_as) {
+        note = `writes anonymously${via}`;
+        why = "No bind DN, so no password is needed";
+      } else if (loc.bind_password_env_set) {
+        tone = "tag-ok";
+        note = `writes as ${loc.writes_as}${via}`;
+        why = `Password from ${loc.bind_password_env}`;
+      } else {
+        tone = "tag-warn";
+        note = `writes as ${loc.writes_as}${via} \u2014 ` +
+               (loc.bind_password_env ? "password not set" : "no password named");
+        why = loc.bind_password_env
+          ? `${loc.bind_password_env} is not set in the server's environment`
+          : "No password environment variable named for this identity";
+      }
+      const tag = el("span", `admin-tag ${tone}`, esc(note));
+      tag.title = why;
+      lr.appendChild(tag);
+
+      if (loc.delegated_children.length) {
+        const sub = el("span", "admin-tag",
+          `${loc.delegated_children.length} sub-delegated`);
+        sub.title = "Nested locations, reconciled by their own passes:\n" +
+          loc.delegated_children.map(c => `${c.label} \u2014 ${c.base_dn}`).join("\n");
+        lr.appendChild(sub);
+      }
+
       const rm = el("button", "admin-danger", "\u2715");
       rm.title = `Stop publishing to ${loc.label}`;
       rm.addEventListener("click", () => deleteOutputLocation(loc));
@@ -277,6 +312,97 @@ function renderUnpublished() {
     `${items.length === 1 ? "it is" : "they are"} defined here but written nowhere.</p>` +
     items.map(i => `<div class="admin-grant-row"><span>${esc(i.path[i.path.length - 1])}</span>` +
                    `<span class="admin-detail">${esc(i.path.join(" / "))}</span></div>`).join("");
+}
+
+// --- dry run ----------------------------------------------------------------
+//
+// Shows what a publishing run would do without doing it. The report says so
+// explicitly, because a page full of green ticks is a good way to believe
+// something has been published when it has not.
+
+async function runPreview() {
+  const btn = document.getElementById("preview-btn");
+  const box = document.getElementById("preview-result");
+  btn.disabled = true;
+  box.hidden = false;
+  box.innerHTML = '<p class="muted">Evaluating…</p>';
+  try {
+    const data = await api("GET", "/api/admin/publish/preview");
+    renderPreview(data);
+  } catch (err) {
+    box.innerHTML = `<p class="admin-status-error">${esc(err.message)}</p>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderPreview(data) {
+  const box = document.getElementById("preview-result");
+  box.innerHTML = "";
+
+  const t = data.totals;
+  box.appendChild(el("p", "preview-headline",
+    `<strong>Nothing has been written.</strong> A run would create ${t.create}, ` +
+    `update ${t.update} and delete ${t.delete} ${t.delete === 1 ? "entry" : "entries"}, ` +
+    `leaving ${t.unchanged} unchanged — from ${data.expressions_evaluated} ` +
+    `expression${data.expressions_evaluated === 1 ? "" : "s"} over ` +
+    `${data.source_groups_read} source group${data.source_groups_read === 1 ? "" : "s"}.`));
+
+  if (!data.locations.length) {
+    box.appendChild(el("p", "admin-empty", "No output locations to publish to."));
+    return;
+  }
+
+  data.locations.forEach(loc => {
+    const block = el("div", "admin-block");
+    block.appendChild(el("div", "admin-row",
+      `<div class="admin-row-main">` +
+      `<span class="admin-name">${esc(loc.label)}</span>` +
+      `<span class="admin-detail">${esc(loc.base_dn)} on ${esc(loc.server_name || "?")}</span>` +
+      `</div>`));
+
+    const body = el("div", "admin-mirrors");
+    if (loc.error) {
+      body.appendChild(el("p", "admin-status-error", esc(loc.error)));
+    }
+    loc.warnings.forEach(w => body.appendChild(el("p", "preview-warning", esc(w))));
+
+    [["create", "Create"], ["update", "Update"], ["delete", "Delete"]].forEach(([key, title]) => {
+      const items = loc[key];
+      if (!items.length) return;
+      body.appendChild(el("p", "admin-sub", `${title} — ${items.length}`));
+      items.forEach(item => body.appendChild(previewRow(key, item)));
+    });
+
+    if (!loc.error && !loc.create.length && !loc.update.length && !loc.delete.length) {
+      body.appendChild(el("p", "admin-empty",
+        `Already matches — ${loc.unchanged} ${loc.unchanged === 1 ? "entry" : "entries"} in place.`));
+    }
+    if (loc.skipped_subtrees.length) {
+      body.appendChild(el("p", "admin-empty",
+        `Skips ${loc.skipped_subtrees.length} sub-delegated subtree` +
+        `${loc.skipped_subtrees.length === 1 ? "" : "s"}: ${esc(loc.skipped_subtrees.join(", "))}`));
+    }
+    block.appendChild(body);
+    box.appendChild(block);
+  });
+}
+
+function previewRow(kind, item) {
+  const row = el("div", `admin-grant-row preview-${kind}`);
+  let detail = item.kind === "group" ? "group" : "container";
+  if (kind === "update" && item.add_count !== undefined) {
+    detail = `+${item.add_count} −${item.remove_count} members`;
+  } else if (item.member_count !== undefined) {
+    detail = `group, ${item.member_count} member${item.member_count === 1 ? "" : "s"}`;
+  } else if (item.replaces_kind) {
+    detail = `replaces a ${item.replaces_kind}`;
+  }
+  row.innerHTML = `<span class="preview-dn">${esc(item.dn)}</span>` +
+                  `<span class="admin-detail">${esc(detail)}</span>`;
+  const sample = (item.members || item.add || []).concat(item.remove || []);
+  if (sample.length) row.title = sample.join("\n");
+  return row;
 }
 
 async function deleteOutputLocation(loc) {
@@ -326,6 +452,8 @@ async function addOutputBranch(e) {
     server_id: Number(field(form, "server_id").value),
     label: field(form, "label").value.trim(),
     base_dn: field(form, "base_dn").value.trim(),
+    bind_dn: field(form, "bind_dn").value.trim(),
+    bind_password_env: field(form, "bind_password_env").value.trim(),
   };
   try {
     await api("POST", "/api/admin/output-locations", values);

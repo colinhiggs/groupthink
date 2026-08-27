@@ -167,6 +167,32 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(sorted(r["name"] for r in store.roots(conn)), ["area", "area (2)"])
         conn.close()
 
+    def test_columns_added_later_reach_an_existing_database(self):
+        # CREATE TABLE IF NOT EXISTS does nothing to a table that already
+        # exists, so a new column in schema.sql never arrives without this.
+        db.bootstrap(self.path)
+        conn = db.connect(self.path)
+        conn.execute("DROP TABLE output_location")
+        conn.execute("""CREATE TABLE output_location (
+            id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL, server_id INTEGER NOT NULL,
+            base_dn TEXT NOT NULL, base_dn_key TEXT NOT NULL, label TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')))""")
+        conn.commit()
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(output_location)")}
+        self.assertNotIn("bind_dn", cols)
+        conn.close()
+
+        summary = db.bootstrap(self.path)
+        self.assertEqual(sorted(summary["added_columns"]),
+                         ["output_location.bind_dn", "output_location.bind_password_env"])
+        conn = db.connect(self.path)
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(output_location)")}
+        self.assertIn("bind_dn", cols)
+        self.assertIn("bind_password_env", cols)
+        conn.close()
+        # And it is not repeated.
+        self.assertIsNone(db.bootstrap(self.path))
+
     def test_the_migrated_database_is_usable(self):
         self.migrate()
         conn = db.connect(self.path)
