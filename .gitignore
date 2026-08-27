@@ -12,8 +12,13 @@ env/
 .env
 *.env
 
-# Local database
+# Local database. The -wal/-shm and .backup suffixes matter: '*.db' does not
+# match them, so without these a copy taken before a migration would be picked
+# up as a new untracked file and committed.
 *.db
+*.db-wal
+*.db-shm
+*.db.backup
 *.sqlite
 *.sqlite3
 

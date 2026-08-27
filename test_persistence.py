@@ -18,6 +18,7 @@ import store
 ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
 SRC_BASE = "ou=groups,dc=example,dc=com"
 ENG_DN = "cn=engineering,ou=eng,ou=groups,dc=example,dc=com"
+ENG_GROUP = "cn=engineering,ou=groups,dc=example,dc=com"
 HR_DN = "cn=payroll,ou=hr,ou=groups,dc=example,dc=com"
 
 
@@ -45,10 +46,7 @@ class Base(unittest.TestCase):
         self.nobody = store.Principal.create("uid=nobody,dc=example,dc=com", [])
 
         self.server = store.add_server(self.conn, self.admin, "primary", "ldaps://ldap1.example.com")
-        self.src = store.add_branch(self.conn, self.admin, self.server, SRC_BASE, "source", "Groups")
-        self.out = store.add_branch(
-            self.conn, self.admin, self.server, "ou=sets,dc=example,dc=com", "output", "Sets"
-        )
+        self.src = store.add_source_branch(self.conn, self.admin, self.server, SRC_BASE, "Groups")
 
 
 class TestConfig(unittest.TestCase):
@@ -85,104 +83,77 @@ class TestConfig(unittest.TestCase):
         self.assertTrue(p.is_admin)
 
 
-class TestBranches(Base):
-    def test_mirror_must_target_a_primary_output(self):
-        mirror = store.add_branch(
-            self.conn, self.admin, self.server, "ou=mirror,dc=example,dc=com",
-            "output", "Mirror", mirror_of_id=self.out,
-        )
-        self.assertIsNotNone(mirror)
-
-        # A mirror of a mirror is refused: replication order would be ambiguous.
+class TestSourceBranches(Base):
+    def test_duplicate_base_dn_on_one_server_rejected(self):
         with self.assertRaises(store.Conflict):
-            store.add_branch(
-                self.conn, self.admin, self.server, "ou=mirror2,dc=example,dc=com",
-                "output", "Mirror2", mirror_of_id=mirror,
-            )
-
-        # A source branch cannot be mirrored.
-        with self.assertRaises(store.Conflict):
-            store.add_branch(
-                self.conn, self.admin, self.server, "ou=mirror3,dc=example,dc=com",
-                "output", "Mirror3", mirror_of_id=self.src,
-            )
-
-    def test_source_branch_cannot_be_a_mirror(self):
-        with self.assertRaises(store.Conflict):
-            store.add_branch(
-                self.conn, self.admin, self.server, "ou=x,dc=example,dc=com",
-                "source", "X", mirror_of_id=self.out,
-            )
-
-    def test_publication_targets_are_primary_then_mirrors(self):
-        m1 = store.add_branch(self.conn, self.admin, self.server, "ou=m1,dc=example,dc=com",
-                              "output", "M1", mirror_of_id=self.out)
-        m2 = store.add_branch(self.conn, self.admin, self.server, "ou=m2,dc=example,dc=com",
-                              "output", "M2", mirror_of_id=self.out)
-        ids = [b["id"] for b in store.publication_targets(self.conn, self.out)]
-        self.assertEqual(ids, [self.out, m1, m2])
-        # Asking a mirror gives the same full fan-out.
-        self.assertEqual([b["id"] for b in store.publication_targets(self.conn, m1)], [self.out, m1, m2])
-
-    def test_expressions_rejected_in_a_mirror_or_source(self):
-        mirror = store.add_branch(self.conn, self.admin, self.server, "ou=m,dc=example,dc=com",
-                                  "output", "M", mirror_of_id=self.out)
-        for branch in (mirror, self.src):
-            with self.assertRaises(store.Conflict):
-                store.create_folder(self.conn, self.admin, branch, "team")
+            store.add_source_branch(self.conn, self.admin, self.server, SRC_BASE, "Dup")
 
     def test_non_admin_cannot_register_infrastructure(self):
         with self.assertRaises(store.PermissionDenied):
             store.add_server(self.conn, self.alice, "rogue", "ldap://rogue")
         with self.assertRaises(store.PermissionDenied):
-            store.add_branch(self.conn, self.alice, self.server, "ou=x,dc=example,dc=com", "source", "X")
+            store.add_source_branch(self.conn, self.alice, self.server,
+                                    "ou=x,dc=example,dc=com", "X")
 
-    def test_duplicate_base_dn_on_one_server_rejected(self):
-        with self.assertRaises(store.Conflict):
-            store.add_branch(self.conn, self.admin, self.server, SRC_BASE, "source", "Dup")
+    def test_relabel_and_delete(self):
+        branch = store.add_source_branch(self.conn, self.admin, self.server,
+                                         "ou=other,dc=example,dc=com", "Other")
+        store.update_source_branch(self.conn, self.admin, branch, "Renamed")
+        self.assertEqual(store.get_source_branch(self.conn, branch)["label"], "Renamed")
+        store.delete_source_branch(self.conn, self.admin, branch)
+        with self.assertRaises(store.NotFound):
+            store.get_source_branch(self.conn, branch)
+
+    def test_deleting_a_branch_takes_its_grants(self):
+        branch = store.add_source_branch(self.conn, self.admin, self.server,
+                                         "ou=other,dc=example,dc=com", "Other")
+        store.grant_source_read(self.conn, self.admin, ENG_GROUP, branch)
+        self.assertEqual(len(store.list_permissions(self.conn, source_branch_id=branch)), 1)
+        store.delete_source_branch(self.conn, self.admin, branch)
+        self.assertEqual(store.list_permissions(self.conn, source_branch_id=branch), [])
 
 
 class TestTree(Base):
     def setUp(self):
         super().setUp()
-        self.team = store.create_folder(self.conn, self.admin, self.out, "team", owner_dn=self.alice.dn)
+        self.team = store.create_folder(self.conn, self.admin, "team", owner_dn=self.alice.dn)
 
     def test_path_is_maintained_on_create(self):
-        sub = store.create_folder(self.conn, self.admin, self.out, "sub", parent_id=self.team)
+        sub = store.create_folder(self.conn, self.admin, "sub", parent_id=self.team)
         self.assertEqual(store.get_node(self.conn, self.team)["path"], f"/{self.team}/")
         self.assertEqual(store.get_node(self.conn, sub)["path"], f"/{self.team}/{sub}/")
 
     def test_sibling_names_must_be_unique(self):
-        store.create_folder(self.conn, self.admin, self.out, "sub", parent_id=self.team)
+        store.create_folder(self.conn, self.admin, "sub", parent_id=self.team)
         with self.assertRaises(store.Conflict):
-            store.create_folder(self.conn, self.admin, self.out, "sub", parent_id=self.team)
+            store.create_folder(self.conn, self.admin, "sub", parent_id=self.team)
         # Root-level siblings are constrained too, despite the NULL parent.
         with self.assertRaises(store.Conflict):
-            store.create_folder(self.conn, self.admin, self.out, "team")
+            store.create_folder(self.conn, self.admin, "team")
 
     def test_expression_cannot_hold_children(self):
-        e = store.create_expression(self.conn, self.admin, self.out, "e",
+        e = store.create_expression(self.conn, self.admin, "e",
                                     expr_group(ENG_DN), parent_id=self.team)
         with self.assertRaises(store.Conflict):
-            store.create_folder(self.conn, self.admin, self.out, "under", parent_id=e)
+            store.create_folder(self.conn, self.admin, "under", parent_id=e)
 
     def test_folder_rejects_an_expression_and_vice_versa(self):
         with self.assertRaises(store.Conflict):
-            store.create_expression(self.conn, self.admin, self.out, "bad", None, parent_id=self.team)
+            store.create_expression(self.conn, self.admin, "bad", None, parent_id=self.team)
         with self.assertRaises(store.Conflict):
             store.update_expression(self.conn, self.admin, self.team, expr=expr_group(ENG_DN))
 
     def test_malformed_expression_rejected(self):
         with self.assertRaises(store.Conflict):
-            store.create_expression(self.conn, self.admin, self.out, "bad",
+            store.create_expression(self.conn, self.admin, "bad",
                                     {"type": "op", "op": "union", "children": [expr_group(ENG_DN)]},
                                     parent_id=self.team)
 
     def test_move_rewrites_the_whole_subtree(self):
-        a = store.create_folder(self.conn, self.admin, self.out, "a", parent_id=self.team)
-        b = store.create_folder(self.conn, self.admin, self.out, "b", parent_id=a)
-        e = store.create_expression(self.conn, self.admin, self.out, "e", expr_group(ENG_DN), parent_id=b)
-        other = store.create_folder(self.conn, self.admin, self.out, "other")
+        a = store.create_folder(self.conn, self.admin, "a", parent_id=self.team)
+        b = store.create_folder(self.conn, self.admin, "b", parent_id=a)
+        e = store.create_expression(self.conn, self.admin, "e", expr_group(ENG_DN), parent_id=b)
+        other = store.create_folder(self.conn, self.admin, "other")
 
         store.move_node(self.conn, self.admin, a, other)
 
@@ -191,32 +162,21 @@ class TestTree(Base):
         self.assertEqual(store.get_node(self.conn, e)["path"], f"/{other}/{a}/{b}/{e}/")
 
     def test_move_into_own_subtree_rejected(self):
-        a = store.create_folder(self.conn, self.admin, self.out, "a", parent_id=self.team)
+        a = store.create_folder(self.conn, self.admin, "a", parent_id=self.team)
         with self.assertRaises(store.Conflict):
             store.move_node(self.conn, self.admin, self.team, a)
 
     def test_delete_cascades(self):
-        a = store.create_folder(self.conn, self.admin, self.out, "a", parent_id=self.team)
-        store.create_expression(self.conn, self.admin, self.out, "e", expr_group(ENG_DN), parent_id=a)
+        a = store.create_folder(self.conn, self.admin, "a", parent_id=self.team)
+        store.create_expression(self.conn, self.admin, "e", expr_group(ENG_DN), parent_id=a)
         store.delete_node(self.conn, self.admin, self.team)
-        self.assertEqual(store.roots_of_branch(self.conn, self.out), [])
-
-    def test_deleting_a_branch_removes_its_tree(self):
-        store.delete_branch(self.conn, self.admin, self.out)
-        self.assertIsNone(store._node_or_none(self.conn, self.team))
-
-    def test_branch_with_mirrors_cannot_be_deleted(self):
-        store.add_branch(self.conn, self.admin, self.server, "ou=m,dc=example,dc=com",
-                         "output", "M", mirror_of_id=self.out)
-        with self.assertRaises(store.Conflict):
-            store.delete_branch(self.conn, self.admin, self.out)
-
+        self.assertEqual(store.roots(self.conn), [])
 
 class TestPermissions(Base):
     def setUp(self):
         super().setUp()
         # Alice owns the eng area; source reads are granted per-subtree.
-        self.team = store.create_folder(self.conn, self.admin, self.out, "eng", owner_dn=self.alice.dn)
+        self.team = store.create_folder(self.conn, self.admin, "eng", owner_dn=self.alice.dn)
         store.grant_source_read(self.conn, self.admin, "cn=eng-leads,dc=example,dc=com",
                                 self.src, scope_dn="ou=eng," + SRC_BASE)
 
@@ -225,15 +185,15 @@ class TestPermissions(Base):
         self.assertTrue(store.can_read_source_dn(self.conn, self.admin, HR_DN))
 
     def test_owner_has_write_on_their_subtree(self):
-        sub = store.create_folder(self.conn, self.alice, self.out, "sub", parent_id=self.team)
+        sub = store.create_folder(self.conn, self.alice, "sub", parent_id=self.team)
         self.assertEqual(store.expression_access(self.conn, self.alice, sub), store.WRITE)
         # Ownership does not leak sideways.
-        other = store.create_folder(self.conn, self.admin, self.out, "hr")
+        other = store.create_folder(self.conn, self.admin, "hr")
         self.assertIsNone(store.expression_access(self.conn, self.alice, other))
 
     def test_grant_is_inherited_by_descendants(self):
-        sub = store.create_folder(self.conn, self.alice, self.out, "sub", parent_id=self.team)
-        deep = store.create_expression(self.conn, self.alice, self.out, "e",
+        sub = store.create_folder(self.conn, self.alice, "sub", parent_id=self.team)
+        deep = store.create_expression(self.conn, self.alice, "e",
                                        expr_group(ENG_DN), parent_id=sub)
         self.assertIsNone(store.expression_access(self.conn, self.bob, deep))
         store.grant_expression_access(self.conn, self.alice, "cn=hr,dc=example,dc=com", self.team, store.READ)
@@ -248,7 +208,7 @@ class TestPermissions(Base):
     def test_read_grant_does_not_allow_writing(self):
         store.grant_expression_access(self.conn, self.alice, "cn=hr,dc=example,dc=com", self.team, store.READ)
         with self.assertRaises(store.PermissionDenied):
-            store.create_folder(self.conn, self.bob, self.out, "sneak", parent_id=self.team)
+            store.create_folder(self.conn, self.bob, "sneak", parent_id=self.team)
 
     def test_stranger_has_no_access(self):
         self.assertIsNone(store.expression_access(self.conn, self.nobody, self.team))
@@ -271,16 +231,16 @@ class TestPermissions(Base):
     def test_cannot_save_an_expression_over_unreadable_sources(self):
         # Alice may read ou=eng but not ou=hr, so an expression spanning both fails.
         with self.assertRaises(store.PermissionDenied):
-            store.create_expression(self.conn, self.alice, self.out, "mixed",
+            store.create_expression(self.conn, self.alice, "mixed",
                                     expr_union(expr_group(ENG_DN), expr_group(HR_DN)),
                                     parent_id=self.team)
         # The readable half alone is fine.
-        ok = store.create_expression(self.conn, self.alice, self.out, "eng-only",
+        ok = store.create_expression(self.conn, self.alice, "eng-only",
                                      expr_group(ENG_DN), parent_id=self.team)
         self.assertIsNotNone(ok)
 
     def test_update_revalidates_sources(self):
-        node = store.create_expression(self.conn, self.alice, self.out, "e",
+        node = store.create_expression(self.conn, self.alice, "e",
                                        expr_group(ENG_DN), parent_id=self.team)
         with self.assertRaises(store.PermissionDenied):
             store.update_expression(self.conn, self.alice, node,
@@ -291,9 +251,9 @@ class TestPermissions(Base):
             store.grant_source_read(self.conn, self.admin, "cn=x", self.src,
                                     scope_dn="ou=other,dc=elsewhere,dc=com")
 
-    def test_source_grants_require_a_source_branch(self):
-        with self.assertRaises(store.Conflict):
-            store.grant_source_read(self.conn, self.admin, "cn=x", self.out)
+    def test_source_grants_need_a_real_source_branch(self):
+        with self.assertRaises(store.NotFound):
+            store.grant_source_read(self.conn, self.admin, ENG_GROUP, 9999)
 
     def test_only_owner_or_admin_may_reassign_ownership(self):
         store.grant_expression_access(self.conn, self.alice, "cn=hr,dc=example,dc=com",
@@ -306,7 +266,7 @@ class TestPermissions(Base):
 
     def test_only_admin_may_create_at_branch_root(self):
         with self.assertRaises(store.PermissionDenied):
-            store.create_folder(self.conn, self.alice, self.out, "toplevel")
+            store.create_folder(self.conn, self.alice, "toplevel")
 
     def test_duplicate_grant_rejected(self):
         store.grant_expression_access(self.conn, self.alice, "cn=hr,dc=example,dc=com", self.team, store.READ)
@@ -331,12 +291,12 @@ class TestPermissions(Base):
         self.assertEqual([r["source_branch_id"] for r in remaining], [self.src])
 
     def test_visible_tree_prunes_but_keeps_paths_to_readable_nodes(self):
-        sub = store.create_folder(self.conn, self.alice, self.out, "sub", parent_id=self.team)
-        deep = store.create_expression(self.conn, self.alice, self.out, "e",
+        sub = store.create_folder(self.conn, self.alice, "sub", parent_id=self.team)
+        deep = store.create_expression(self.conn, self.alice, "e",
                                        expr_group(ENG_DN), parent_id=sub)
         store.grant_expression_access(self.conn, self.alice, "cn=hr,dc=example,dc=com", deep, store.READ)
 
-        tree = store.visible_tree(self.conn, self.bob, self.out)
+        tree = store.visible_tree(self.conn, self.bob)
         # Bob reaches the granted leaf through folders he cannot read himself.
         self.assertEqual(len(tree), 1)
         self.assertIsNone(tree[0]["access"])
@@ -347,10 +307,10 @@ class TestPermissions(Base):
         self.assertIsNotNone(leaf["expression"])
 
         # A principal with nothing sees nothing at all.
-        self.assertEqual(store.visible_tree(self.conn, self.nobody, self.out), [])
+        self.assertEqual(store.visible_tree(self.conn, self.nobody), [])
 
     def test_node_expression_requires_read(self):
-        node = store.create_expression(self.conn, self.alice, self.out, "e",
+        node = store.create_expression(self.conn, self.alice, "e",
                                        expr_group(ENG_DN), parent_id=self.team)
         self.assertEqual(store.node_expression(self.conn, self.alice, node)["dn"], ENG_DN)
         with self.assertRaises(store.PermissionDenied):
@@ -360,16 +320,16 @@ class TestPermissions(Base):
 class TestReferences(Base):
     def setUp(self):
         super().setUp()
-        self.folder = store.create_folder(self.conn, self.admin, self.out, "sets")
-        self.a = store.create_expression(self.conn, self.admin, self.out, "a",
+        self.folder = store.create_folder(self.conn, self.admin, "sets")
+        self.a = store.create_expression(self.conn, self.admin, "a",
                                          expr_group(ENG_DN), parent_id=self.folder)
-        self.b = store.create_expression(self.conn, self.admin, self.out, "b",
+        self.b = store.create_expression(self.conn, self.admin, "b",
                                          expr_union(expr_ref(self.a), expr_group(HR_DN)),
                                          parent_id=self.folder)
 
     def test_raw_leaves_are_no_longer_a_valid_expression(self):
         with self.assertRaises(store.Conflict):
-            store.create_expression(self.conn, self.admin, self.out, "raw",
+            store.create_expression(self.conn, self.admin, "raw",
                                     {"type": "raw", "filter": "(department=Sales)"},
                                     parent_id=self.folder)
 
@@ -378,14 +338,14 @@ class TestReferences(Base):
         self.assertEqual(store.dependents_closure(self.conn, self.a), {self.b})
 
     def test_edges_are_rewritten_on_update(self):
-        c = store.create_expression(self.conn, self.admin, self.out, "c",
+        c = store.create_expression(self.conn, self.admin, "c",
                                     expr_group(ENG_DN), parent_id=self.folder)
         store.update_expression(self.conn, self.admin, self.b, expr=expr_ref(c))
         self.assertEqual(store.dependencies_closure(self.conn, self.b), {c})
         self.assertEqual(store.dependents_closure(self.conn, self.a), set())
 
     def test_transitive_closure(self):
-        c = store.create_expression(self.conn, self.admin, self.out, "c",
+        c = store.create_expression(self.conn, self.admin, "c",
                                     expr_ref(self.b), parent_id=self.folder)
         self.assertEqual(store.dependencies_closure(self.conn, c), {self.a, self.b})
         self.assertEqual(store.dependents_closure(self.conn, self.a), {self.b, c})
@@ -402,9 +362,9 @@ class TestReferences(Base):
         self.assertIn("circular", str(cm.exception).lower())
 
     def test_long_cycle_rejected_and_path_reported(self):
-        c = store.create_expression(self.conn, self.admin, self.out, "c",
+        c = store.create_expression(self.conn, self.admin, "c",
                                     expr_ref(self.b), parent_id=self.folder)
-        d = store.create_expression(self.conn, self.admin, self.out, "d",
+        d = store.create_expression(self.conn, self.admin, "d",
                                     expr_ref(c), parent_id=self.folder)
         with self.assertRaises(store.Conflict) as cm:
             store.update_expression(self.conn, self.admin, self.a, expr=expr_ref(d))
@@ -415,12 +375,12 @@ class TestReferences(Base):
 
     def test_new_expression_can_reference_anything_readable(self):
         # A brand-new node has no dependants, so no reference can be circular.
-        node = store.create_expression(self.conn, self.admin, self.out, "fresh",
+        node = store.create_expression(self.conn, self.admin, "fresh",
                                        expr_ref(self.b), parent_id=self.folder)
         self.assertEqual(store.dependencies_closure(self.conn, node), {self.a, self.b})
 
     def test_forbidden_targets_match_what_the_picker_hides(self):
-        c = store.create_expression(self.conn, self.admin, self.out, "c",
+        c = store.create_expression(self.conn, self.admin, "c",
                                     expr_ref(self.b), parent_id=self.folder)
         forbidden = store.forbidden_reference_targets(self.conn, self.a)
         self.assertEqual(forbidden, {self.a, self.b, c})
@@ -434,21 +394,21 @@ class TestReferences(Base):
         self.assertEqual(store.referenceable_nodes(self.conn, self.alice), [])
 
     def test_referencing_an_unreadable_expression_denied(self):
-        team = store.create_folder(self.conn, self.admin, self.out, "team", owner_dn=self.alice.dn)
+        team = store.create_folder(self.conn, self.admin, "team", owner_dn=self.alice.dn)
         store.grant_source_read(self.conn, self.admin, "cn=eng-leads,dc=example,dc=com", self.src)
         with self.assertRaises(store.PermissionDenied):
-            store.create_expression(self.conn, self.alice, self.out, "peek",
+            store.create_expression(self.conn, self.alice, "peek",
                                     expr_ref(self.a), parent_id=team)
 
     def test_referencing_a_folder_rejected(self):
         with self.assertRaises(store.Conflict) as cm:
-            store.create_expression(self.conn, self.admin, self.out, "x",
+            store.create_expression(self.conn, self.admin, "x",
                                     expr_ref(self.folder), parent_id=self.folder)
         self.assertIn("folder", str(cm.exception))
 
     def test_referencing_a_missing_node_rejected(self):
         with self.assertRaises(store.Conflict):
-            store.create_expression(self.conn, self.admin, self.out, "x",
+            store.create_expression(self.conn, self.admin, "x",
                                     expr_ref(9999), parent_id=self.folder)
 
     def test_cannot_delete_a_referenced_expression(self):
@@ -457,8 +417,8 @@ class TestReferences(Base):
         self.assertIn("'b'", str(cm.exception))
 
     def test_cannot_delete_a_folder_containing_a_referenced_expression(self):
-        outside = store.create_folder(self.conn, self.admin, self.out, "outside")
-        store.create_expression(self.conn, self.admin, self.out, "user",
+        outside = store.create_folder(self.conn, self.admin, "outside")
+        store.create_expression(self.conn, self.admin, "user",
                                 expr_ref(self.a), parent_id=outside)
         with self.assertRaises(store.Conflict):
             store.delete_node(self.conn, self.admin, self.folder)
@@ -467,7 +427,7 @@ class TestReferences(Base):
         # a and b both live in 'sets' and only reference each other, so removing
         # the folder leaves nothing dangling.
         store.delete_node(self.conn, self.admin, self.folder)
-        self.assertEqual(store.roots_of_branch(self.conn, self.out), [])
+        self.assertEqual(store.roots(self.conn), [])
 
     def test_resolver_expands_references_for_compile_and_evaluate(self):
         resolve = store.resolver_for(self.conn, self.admin)
@@ -521,12 +481,11 @@ class TestConcurrentCycles(unittest.TestCase):
 
         conn = db.connect(self.path)
         srv = store.add_server(conn, self.admin, "s", "ldap://x")
-        self.out = store.add_branch(conn, self.admin, srv, "ou=sets,dc=x", "output", "Sets")
-        store.add_branch(conn, self.admin, srv, SRC_BASE, "source", "Src")
-        folder = store.create_folder(conn, self.admin, self.out, "f")
-        self.a = store.create_expression(conn, self.admin, self.out, "a",
+        store.add_source_branch(conn, self.admin, srv, SRC_BASE, "Src")
+        folder = store.create_folder(conn, self.admin, "f")
+        self.a = store.create_expression(conn, self.admin, "a",
                                          expr_group(ENG_DN), parent_id=folder)
-        self.b = store.create_expression(conn, self.admin, self.out, "b",
+        self.b = store.create_expression(conn, self.admin, "b",
                                          expr_group(ENG_DN), parent_id=folder)
         conn.commit()
         conn.close()
@@ -596,8 +555,8 @@ class TestForeignKeysEnforced(Base):
         # Without PRAGMA foreign_keys=ON this insert would quietly succeed.
         with self.assertRaises(store.Conflict):
             store._guard_integrity(lambda: self.conn.execute(
-                "INSERT INTO directory_branch (server_id, base_dn, base_dn_key, role, label) "
-                "VALUES (9999, 'ou=x', 'ou=x', 'source', 'X')"
+                "INSERT INTO source_branch (server_id, base_dn, base_dn_key, label) "
+                "VALUES (9999, 'ou=x', 'ou=x', 'X')"
             ))
 
 

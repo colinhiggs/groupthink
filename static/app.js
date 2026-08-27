@@ -11,9 +11,9 @@ let textMode = "settheory"; // "settheory" | "filter"
 // against it, which is what stops a circular reference being built at all.
 let editingNodeId = null;
 
-// Where a new expression will be saved: {branch_id, segments, label}. The
-// segments are folder names from the branch root; any that do not exist are
-// created by the server when the save happens.
+// Where a new expression will be saved: {segments, label}. The segments are
+// folder names from the top of the published set tree; any that do not exist
+// are created by the server when the save happens.
 let saveLocation = null;
 
 // The name of the expression being edited, and a snapshot of it as last saved
@@ -23,6 +23,10 @@ let editingBaseline = null;
 
 // Set by initImpersonation so the tap handler can fill the user list too.
 let loadImpersonationUsers = null;
+
+// What the published set tree is called in breadcrumbs. Supplied by the server
+// so the two never disagree about the word.
+let setTreeLabel = "Published sets";
 
 // stable colors per leaf, keyed by group DN (or referenced expression id)
 const leafColorMap = {};
@@ -622,9 +626,9 @@ function activatePickerRow(row) {
 // offered as something to create, so putting an expression in a new area is one
 // action instead of "make the folder, come back, save".
 //
-// The chosen location travels as {branch_id, segments}. The server walks the
-// segments and creates what is missing, which keeps the folder-creation
-// permission checks in one place rather than duplicating them here.
+// The chosen location travels as a list of folder names. The server walks them
+// and creates what is missing, which keeps the folder-creation permission
+// checks in one place rather than duplicating them here.
 
 function locationLabel(loc) {
   return loc.label || "Choose a location";
@@ -691,7 +695,11 @@ function initSaveLocation() {
 
 async function loadDefaultSaveLocation() {
   try {
-    const res = await fetch("/api/save-locations");
+    const [branches, res] = await Promise.all([
+      fetch("/api/branches").then(r => r.json()).catch(() => ({})),
+      fetch("/api/save-locations"),
+    ]);
+    if (branches.set_tree) setTreeLabel = branches.set_tree;
     const data = await res.json();
     const first = (data.locations || [])[0];
     setSaveLocation(first || null);
@@ -703,19 +711,14 @@ async function loadDefaultSaveLocation() {
   }
 }
 
-// Turn what was typed into {branch_id, segments} against a known branch.
-function parseTypedLocation(text, branches) {
+// Turn what was typed into a list of folder names. A leading segment naming
+// the tree itself is optional, so both "Published sets/access" and "access"
+// mean the same place.
+function parseTypedLocation(text, treeLabel) {
   const parts = text.split("/").map(s => s.trim()).filter(Boolean);
   if (parts.length === 0) return null;
-  // The first segment names the output branch when it matches one; otherwise
-  // the whole path is taken as relative to the only branch available.
-  const head = parts[0].toLowerCase();
-  const named = branches.find(b => b.label.toLowerCase() === head);
-  if (named) return { branch_id: named.branch_id, segments: parts.slice(1), branchLabel: named.label };
-  if (branches.length === 1) {
-    return { branch_id: branches[0].branch_id, segments: parts, branchLabel: branches[0].label };
-  }
-  return null;
+  if (parts[0].toLowerCase() === treeLabel.toLowerCase()) parts.shift();
+  return { segments: parts };
 }
 
 async function renderSaveLocations(queryOverride) {
@@ -733,17 +736,14 @@ async function renderSaveLocations(queryOverride) {
     existing.forEach(loc => listEl.appendChild(buildLocationRow(loc)));
 
     // Offer to create when what was typed is a path nobody already has.
-    const branches = await knownOutputBranches();
-    const typed = text ? parseTypedLocation(text, branches) : null;
+    const typed = text ? parseTypedLocation(text, setTreeLabel) : null;
     const alreadyThere = typed && existing.some(l =>
-      l.branch_id === typed.branch_id &&
       l.segments.join("/").toLowerCase() === typed.segments.join("/").toLowerCase());
 
     if (typed && typed.segments.length && !alreadyThere) {
-      const label = [typed.branchLabel, ...typed.segments].join(" / ");
-      const row = buildLocationRow(
-        { branch_id: typed.branch_id, segments: typed.segments, label },
-        `Create ${typed.segments.join(" / ")}`);
+      const label = [setTreeLabel, ...typed.segments].join(" / ");
+      const row = buildLocationRow({ segments: typed.segments, label },
+                                   `Create ${typed.segments.join(" / ")}`);
       row.classList.add("save-location-create");
       listEl.prepend(row);
     }
@@ -754,20 +754,6 @@ async function renderSaveLocations(queryOverride) {
   } catch (err) {
     listEl.innerHTML = `<p class="muted tree-loading">${escapeHtml(err.message)}</p>`;
   }
-}
-
-let outputBranchesCache = null;
-async function knownOutputBranches() {
-  if (outputBranchesCache) return outputBranchesCache;
-  const res = await fetch("/api/save-locations");
-  const data = await res.json();
-  const seen = new Map();
-  (data.locations || []).forEach(l => {
-    const label = l.label.split(" / ")[0];
-    if (!seen.has(l.branch_id)) seen.set(l.branch_id, { branch_id: l.branch_id, label });
-  });
-  outputBranchesCache = [...seen.values()];
-  return outputBranchesCache;
 }
 
 function buildLocationRow(loc, note) {
@@ -1171,7 +1157,7 @@ async function saveExpression() {
       });
     } else {
       if (!saveLocation) throw new Error("Choose somewhere to save this expression");
-      res = await fetch(`/api/branches/${saveLocation.branch_id}/nodes`, {
+      res = await fetch("/api/nodes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1196,8 +1182,6 @@ async function saveExpression() {
     markEditingBaseline();
     showSaveStatus(`Saved “${name}”.`, "ok");
     refreshPicker();
-    // A save may have created folders, so the location list is now stale.
-    outputBranchesCache = null;
   } catch (err) {
     showSaveStatus(err.message, "error");
   } finally {

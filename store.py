@@ -49,8 +49,6 @@ _RANK = {None: 0, READ: 1, WRITE: 2}
 FOLDER = "folder"
 EXPRESSION = "expression"
 
-SOURCE = "source"
-OUTPUT = "output"
 
 
 class StoreError(Exception):
@@ -145,15 +143,17 @@ def _placeholders(values):
 # messages are accurate but leak schema detail into API responses, so the ones a
 # user can actually trigger are given a sentence instead.
 _FRIENDLY_CONFLICTS = (
-    ("expression_node.branch_id, expression_node.name",
-     "A node with that name already exists at the top of this branch"),
+    ("expression_node.name",
+     "A node with that name already exists at the top of the tree"),
     ("idx_node_root_name",
-     "A node with that name already exists at the top of this branch"),
+     "A node with that name already exists at the top of the tree"),
+    ("output_location.server_id, output_location.base_dn_key",
+     "Something is already published to that base DN on that server"),
     ("expression_node.parent_id, expression_node.name",
      "A node with that name already exists in that folder"),
     ("idx_node_sibling_name",
      "A node with that name already exists in that folder"),
-    ("directory_branch.server_id, directory_branch.base_dn",
+    ("source_branch.server_id, source_branch.base_dn",
      "That base DN is already registered on this server"),
     ("ldap_server.name", "A server with that name is already registered"),
     ("idx_perm_node_unique", "That group already has that access on this node"),
@@ -206,9 +206,46 @@ def list_servers(conn):
     return _rows(conn, "SELECT * FROM ldap_server ORDER BY name")
 
 
-def delete_server(conn, principal, server_id):
+_UNSET = object()
+
+
+def update_server(conn, principal, server_id, name=_UNSET, uri=_UNSET, bind_dn=_UNSET,
+                  bind_password_env=_UNSET, start_tls=_UNSET):
+    """Change a registered server. Administrative."""
+    _require_admin(principal, "change an LDAP server")
+    get_server(conn, server_id)
+    fields = {"name": name, "uri": uri, "bind_dn": bind_dn,
+              "bind_password_env": bind_password_env, "start_tls": start_tls}
+    sets, args = [], []
+    for column, value in fields.items():
+        if value is _UNSET:
+            continue
+        sets.append(f"{column} = ?")
+        args.append(1 if (column == "start_tls" and value) else
+                    0 if column == "start_tls" else value)
+    if not sets:
+        return
+    args.append(server_id)
+    _guard_integrity(lambda: conn.execute(
+        f"UPDATE ldap_server SET {', '.join(sets)} WHERE id = ?", args))
+
+
+def delete_server(conn, principal, server_id, force=False):
+    """
+    Remove a server. Refused while it still has branches unless forced, because
+    the cascade would take those branches' saved expressions with it — a lot of
+    work to destroy behind a single click.
+    """
     _require_admin(principal, "delete an LDAP server")
     get_server(conn, server_id)
+    branches = _rows(conn, "SELECT * FROM source_branch WHERE server_id = ?", (server_id,))
+    if branches and not force:
+        labels = ", ".join(f"'{b['label']}'" for b in branches)
+        raise Conflict(
+            f"That server still holds {len(branches)} branch"
+            f"{'' if len(branches) == 1 else 'es'} ({labels}). Remove them first, "
+            "or confirm that you want them and everything saved in them deleted."
+        )
     _guard_integrity(lambda: conn.execute("DELETE FROM ldap_server WHERE id = ?", (server_id,)))
 
 
@@ -216,77 +253,149 @@ def delete_server(conn, principal, server_id):
 # Branches
 # ---------------------------------------------------------------------------
 
-def add_branch(conn, principal, server_id, base_dn, role, label, mirror_of_id=None):
-    """
-    Register a top branch on a server.
-
-    role='source'  a tree of groups expressions may be built from.
-    role='output'  a tree published groups are written into. Pass mirror_of_id
-                   to make it a mirror of an existing primary output branch;
-                   omit it for a primary.
-    """
-    _require_admin(principal, "register a directory branch")
-    if role not in (SOURCE, OUTPUT):
-        raise Conflict(f"role must be '{SOURCE}' or '{OUTPUT}', not {role!r}")
-    if mirror_of_id is not None and role != OUTPUT:
-        raise Conflict("only an output branch can be a mirror")
+def add_source_branch(conn, principal, server_id, base_dn, label):
+    """Register a base DN to read groups from."""
+    _require_admin(principal, "register a source branch")
     get_server(conn, server_id)
-
     cur = _guard_integrity(lambda: conn.execute(
-        """INSERT INTO directory_branch (server_id, base_dn, base_dn_key, role, label, mirror_of_id)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (server_id, base_dn, _norm(base_dn), role, label, mirror_of_id),
+        """INSERT INTO source_branch (server_id, base_dn, base_dn_key, label)
+           VALUES (?, ?, ?, ?)""",
+        (server_id, base_dn, _norm(base_dn), label),
     ))
     return cur.lastrowid
 
 
-def get_branch(conn, branch_id):
-    row = _row(conn, "SELECT * FROM directory_branch WHERE id = ?", (branch_id,))
+def get_source_branch(conn, branch_id):
+    row = _row(conn, "SELECT * FROM source_branch WHERE id = ?", (branch_id,))
     if row is None:
-        raise NotFound(f"No such branch: {branch_id}")
+        raise NotFound(f"No such source branch: {branch_id}")
     return row
 
 
-def list_branches(conn, role=None):
-    if role is None:
-        return _rows(conn, "SELECT * FROM directory_branch ORDER BY role, label")
-    return _rows(conn, "SELECT * FROM directory_branch WHERE role = ? ORDER BY label", (role,))
+def list_source_branches(conn):
+    return _rows(conn, "SELECT * FROM source_branch ORDER BY label")
 
 
-def list_primary_output_branches(conn):
-    return _rows(
-        conn,
-        "SELECT * FROM directory_branch WHERE role = ? AND mirror_of_id IS NULL ORDER BY label",
-        (OUTPUT,),
-    )
+def update_source_branch(conn, principal, branch_id, label):
+    """Rename a source branch. Its server and base DN are what it *is*, so
+    changing those means registering a different branch."""
+    _require_admin(principal, "change a source branch")
+    get_source_branch(conn, branch_id)
+    _guard_integrity(lambda: conn.execute(
+        "UPDATE source_branch SET label = ? WHERE id = ?", (label, branch_id)))
 
 
-def mirrors_of(conn, branch_id):
-    return _rows(
-        conn, "SELECT * FROM directory_branch WHERE mirror_of_id = ? ORDER BY label", (branch_id,)
-    )
+def delete_source_branch(conn, principal, branch_id):
+    """Remove a source branch, and with it the read grants scoped to it."""
+    _require_admin(principal, "delete a source branch")
+    get_source_branch(conn, branch_id)
+    _guard_integrity(lambda: conn.execute("DELETE FROM source_branch WHERE id = ?", (branch_id,)))
 
 
-def publication_targets(conn, branch_id):
+# ---------------------------------------------------------------------------
+# Output locations
+# ---------------------------------------------------------------------------
+#
+# Where a folder of the published set tree is written out as real groups with
+# fully evaluated memberships. A folder may name several, and each is an
+# independent destination — two locations on one folder is how the same groups
+# reach two directories.
+
+def add_output_location(conn, principal, node_id, server_id, base_dn, label):
+    """Send a folder's contents to a place in a directory. Administrative."""
+    _require_admin(principal, "add an output location")
+    node = get_node(conn, node_id)
+    if node["kind"] != FOLDER:
+        raise Conflict("only a folder can be published to a location — an "
+                       "expression is written inside whichever folder covers it")
+    get_server(conn, server_id)
+    cur = _guard_integrity(lambda: conn.execute(
+        """INSERT INTO output_location (node_id, server_id, base_dn, base_dn_key, label)
+           VALUES (?, ?, ?, ?, ?)""",
+        (node_id, server_id, base_dn, _norm(base_dn), label)))
+    return cur.lastrowid
+
+
+def get_output_location(conn, location_id):
+    row = _row(conn, "SELECT * FROM output_location WHERE id = ?", (location_id,))
+    if row is None:
+        raise NotFound(f"No such output location: {location_id}")
+    return row
+
+
+def list_output_locations(conn, node_id=None):
+    if node_id is None:
+        return _rows(conn, "SELECT * FROM output_location ORDER BY label")
+    return _rows(conn, "SELECT * FROM output_location WHERE node_id = ? ORDER BY label",
+                 (node_id,))
+
+
+def update_output_location(conn, principal, location_id, label):
+    _require_admin(principal, "change an output location")
+    get_output_location(conn, location_id)
+    _guard_integrity(lambda: conn.execute(
+        "UPDATE output_location SET label = ? WHERE id = ?", (label, location_id)))
+
+
+def delete_output_location(conn, principal, location_id):
+    _require_admin(principal, "remove an output location")
+    get_output_location(conn, location_id)
+    conn.execute("DELETE FROM output_location WHERE id = ?", (location_id,))
+
+
+def output_locations_for(conn, node_id):
     """
-    Every branch a primary's groups must be written to: the primary itself
-    followed by its mirrors. Publishing code should walk exactly this list, so
-    that adding a mirror needs no change anywhere else.
+    Where a node's evaluated group is written: the locations of the nearest
+    folder at or above it that has any.
+
+    Deepest wins. A folder inside a folder that both have locations does not
+    publish to its parent's as well — the closer one takes over its subtree
+    entirely, so every group lands in exactly one place per chain.
     """
-    branch = get_branch(conn, branch_id)
-    if branch["role"] != OUTPUT:
-        raise Conflict("only an output branch has publication targets")
-    if branch["mirror_of_id"] is not None:
-        # Asking a mirror where to publish means the primary and all its peers.
-        branch = get_branch(conn, branch["mirror_of_id"])
-    return [branch] + list(mirrors_of(conn, branch["id"]))
+    node = get_node(conn, node_id)
+    for ancestor in reversed(_path_ids(node["path"]) or [node_id]):
+        found = list_output_locations(conn, ancestor)
+        if found:
+            return {"node_id": ancestor, "locations": found}
+    return {"node_id": None, "locations": []}
 
 
-def delete_branch(conn, principal, branch_id):
-    _require_admin(principal, "delete a directory branch")
-    get_branch(conn, branch_id)
-    # ON DELETE RESTRICT on mirror_of_id turns "still has mirrors" into a Conflict.
-    _guard_integrity(lambda: conn.execute("DELETE FROM directory_branch WHERE id = ?", (branch_id,)))
+def publication_plan(conn):
+    """
+    What gets written where: one entry per folder that has output locations,
+    listing the nodes it covers.
+
+    A folder covers its whole subtree except the parts a deeper folder with its
+    own locations has taken over. Publishing code should walk exactly this, so
+    that adding a location needs no change anywhere else.
+    """
+    anchored = {r["node_id"] for r in _rows(conn, "SELECT DISTINCT node_id FROM output_location")}
+    if not anchored:
+        return []
+
+    nodes = {r["id"]: r for r in _rows(conn, "SELECT * FROM expression_node ORDER BY path")}
+    plan = []
+    for anchor_id in sorted(anchored, key=lambda i: nodes[i]["path"] if i in nodes else ""):
+        anchor = nodes.get(anchor_id)
+        if anchor is None:
+            continue
+        covered = []
+        for node in nodes.values():
+            if not node["path"].startswith(anchor["path"]) or node["id"] == anchor_id:
+                continue
+            chain = _path_ids(node["path"])
+            # The nearest anchored ancestor decides; anything closer than this
+            # anchor claims the node instead.
+            nearest = next((a for a in reversed(chain[:-1]) if a in anchored), None)
+            if nearest == anchor_id:
+                covered.append(node)
+        plan.append({
+            "node": anchor,
+            "locations": list_output_locations(conn, anchor_id),
+            "covered": covered,
+            "expressions": [n for n in covered if n["kind"] == EXPRESSION],
+        })
+    return plan
 
 
 def source_branch_for_dn(conn, dn):
@@ -298,7 +407,7 @@ def source_branch_for_dn(conn, dn):
     permissions on it read.
     """
     best = None
-    for branch in list_branches(conn, SOURCE):
+    for branch in list_source_branches(conn):
         if dn_within(dn, branch["base_dn"]):
             if best is None or len(branch["base_dn_key"]) > len(best["base_dn_key"]):
                 best = branch
@@ -506,7 +615,7 @@ def accessible_expression_index(conn, principal):
     queries. This pulls the nodes and the principal's grants once each and does
     the same walk in Python, so listing stays flat in the number of round trips.
 
-    Returns {node_id: {"row", "access", "path_names", "branch_id"}} for nodes
+    Returns {node_id: {"row", "access", "path_names"}} for nodes
     with any access at all.
     """
     rows = _rows(conn, "SELECT * FROM expression_node ORDER BY path")
@@ -547,13 +656,12 @@ def accessible_expression_index(conn, principal):
         out[node_id] = {
             "row": row,
             "access": access,
-            "branch_id": row["branch_id"],
             "path_names": [name_of[i] for i in chain if i in name_of],
         }
     return out
 
 
-def referenceable_nodes(conn, principal, for_node_id=None, branch_id=None):
+def referenceable_nodes(conn, principal, for_node_id=None):
     """
     The saved expressions this principal may reference from `for_node_id`:
     readable, an expression rather than a folder, and not cycle-forming.
@@ -563,7 +671,7 @@ def referenceable_nodes(conn, principal, for_node_id=None, branch_id=None):
     rows = [e["row"] for e in index.values()
             if e["row"]["kind"] == EXPRESSION
             and e["row"]["id"] not in forbidden
-            and (branch_id is None or e["row"]["branch_id"] == branch_id)]
+            ]
     return sorted(rows, key=lambda r: r["name"].lower())
 
 
@@ -586,27 +694,22 @@ def resolver_for(conn, principal):
     return resolve
 
 
-def _parent_path(conn, branch_id, parent_id):
+def _parent_path(conn, parent_id):
     if parent_id is None:
         return "/"
     parent = get_node(conn, parent_id)
     if parent["kind"] != FOLDER:
         raise Conflict("only a folder can contain other nodes")
-    if parent["branch_id"] != branch_id:
-        raise Conflict("parent belongs to a different branch")
     return parent["path"]
 
 
-def _create_node(conn, principal, branch_id, parent_id, name, kind, owner_dn, expr, description):
+def _create_node(conn, principal, parent_id, name, kind, owner_dn, expr, description):
     db.begin_immediate(conn)
-    branch = get_branch(conn, branch_id)
-    if branch["role"] != OUTPUT or branch["mirror_of_id"] is not None:
-        raise Conflict("expressions can only be saved in a primary output branch")
 
-    # Creating inside a folder needs write on that folder; creating at the root
-    # of a branch is a branch-level act, so it needs the admin group.
+    # Creating inside a folder needs write on that folder; creating at the top
+    # of the tree shapes the tree itself, so it needs the admin group.
     if parent_id is None:
-        _require_admin(principal, "create a node at the root of an output branch")
+        _require_admin(principal, "create a node at the top of the published set tree")
     else:
         require_expression_access(conn, principal, parent_id, WRITE)
 
@@ -625,33 +728,33 @@ def _create_node(conn, principal, branch_id, parent_id, name, kind, owner_dn, ex
     owner = owner_dn or principal.dn
     expr_json = json.dumps(expr) if expr is not None else None
 
-    _parent_path(conn, branch_id, parent_id)  # validates placement before insert
+    _parent_path(conn, parent_id)  # validates placement before insert
 
     cur = _guard_integrity(lambda: conn.execute(
         """INSERT INTO expression_node
-               (branch_id, parent_id, name, kind, owner_dn, owner_key, expr_json, description)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (branch_id, parent_id, name, kind, owner, _norm(owner), expr_json, description),
+               (parent_id, name, kind, owner_dn, owner_key, expr_json, description)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (parent_id, name, kind, owner, _norm(owner), expr_json, description),
     ))
     node_id = cur.lastrowid
 
     # The path can only be written once the row has an id.
-    path = f"{_parent_path(conn, branch_id, parent_id)}{node_id}/"
+    path = f"{_parent_path(conn, parent_id)}{node_id}/"
     conn.execute("UPDATE expression_node SET path = ? WHERE id = ?", (path, node_id))
     if kind == EXPRESSION:
         _sync_dependencies(conn, node_id, expr)
     return node_id
 
 
-def create_folder(conn, principal, branch_id, name, parent_id=None, owner_dn=None, description=None):
-    """A folder publishes as an OU and gives the output tree its shape."""
-    return _create_node(conn, principal, branch_id, parent_id, name, FOLDER, owner_dn, None, description)
+def create_folder(conn, principal, name, parent_id=None, owner_dn=None, description=None):
+    """A folder publishes as an OU and gives the tree its shape."""
+    return _create_node(conn, principal, parent_id, name, FOLDER, owner_dn, None, description)
 
 
-def create_expression(conn, principal, branch_id, name, expr, parent_id=None,
+def create_expression(conn, principal, name, expr, parent_id=None,
                       owner_dn=None, description=None):
     """An expression publishes as a group whose members are the evaluated set."""
-    return _create_node(conn, principal, branch_id, parent_id, name, EXPRESSION, owner_dn, expr, description)
+    return _create_node(conn, principal, parent_id, name, EXPRESSION, owner_dn, expr, description)
 
 
 def update_expression(conn, principal, node_id, expr=None, name=None, description=None):
@@ -714,13 +817,11 @@ def move_node(conn, principal, node_id, new_parent_id):
     require_expression_access(conn, principal, node_id, WRITE)
 
     if new_parent_id is None:
-        _require_admin(principal, "move a node to the root of an output branch")
+        _require_admin(principal, "move a node to the top of the published set tree")
         new_parent_path = "/"
     else:
         parent = get_node(conn, new_parent_id)
         require_expression_access(conn, principal, new_parent_id, WRITE)
-        if parent["branch_id"] != node["branch_id"]:
-            raise Conflict("a node cannot move between branches")
         if parent["kind"] != FOLDER:
             raise Conflict("only a folder can contain other nodes")
         # Moving a folder inside itself would detach the subtree from the tree.
@@ -788,12 +889,11 @@ def children_of(conn, node_id):
     return _rows(conn, "SELECT * FROM expression_node WHERE parent_id = ? ORDER BY kind, name", (node_id,))
 
 
-def roots_of_branch(conn, branch_id):
+def roots(conn):
+    """The top-level nodes of the published set tree."""
     return _rows(
         conn,
-        "SELECT * FROM expression_node WHERE branch_id = ? AND parent_id IS NULL ORDER BY kind, name",
-        (branch_id,),
-    )
+        "SELECT * FROM expression_node WHERE parent_id IS NULL ORDER BY kind, name")
 
 
 def node_path_names(conn, node):
@@ -804,7 +904,7 @@ def node_path_names(conn, node):
     return [by_id[i] for i in chain if i in by_id]
 
 
-def find_child_folder(conn, branch_id, parent_id, name):
+def find_child_folder(conn, parent_id, name):
     """
     A folder by name among a parent's children, matched case-insensitively.
 
@@ -814,8 +914,8 @@ def find_child_folder(conn, branch_id, parent_id, name):
     """
     if parent_id is None:
         rows = _rows(conn,
-                     "SELECT * FROM expression_node WHERE branch_id = ? AND parent_id IS NULL AND kind = ?",
-                     (branch_id, FOLDER))
+                     "SELECT * FROM expression_node WHERE parent_id IS NULL AND kind = ?",
+                     (FOLDER,))
     else:
         rows = _rows(conn, "SELECT * FROM expression_node WHERE parent_id = ? AND kind = ?",
                      (parent_id, FOLDER))
@@ -826,7 +926,7 @@ def find_child_folder(conn, branch_id, parent_id, name):
     return None
 
 
-def resolve_folder_path(conn, principal, branch_id, segments, create=False):
+def resolve_folder_path(conn, principal, segments, create=False):
     """
     Walk a list of folder names from a branch root and return the id of the
     last one, creating any that are missing when `create` is set.
@@ -836,29 +936,25 @@ def resolve_folder_path(conn, principal, branch_id, segments, create=False):
     branch root and write access anywhere below. A caller who may not create
     the folder therefore cannot create it by naming it in a path.
     """
-    get_branch(conn, branch_id)
     parent_id = None
     for name in segments:
         name = (name or "").strip()
         if not name:
             continue
-        existing = find_child_folder(conn, branch_id, parent_id, name)
+        existing = find_child_folder(conn, parent_id, name)
         if existing is not None:
             parent_id = existing["id"]
             continue
         if not create:
             raise NotFound(f"No folder named '{name}' in that location")
-        parent_id = create_folder(conn, principal, branch_id, name, parent_id=parent_id)
+        parent_id = create_folder(conn, principal, name, parent_id=parent_id)
     return parent_id
 
 
-def writable_folders(conn, principal, branch_id):
-    """Folders in a branch this principal may create inside."""
+def writable_folders(conn, principal):
+    """Folders this principal may create inside."""
     rows = _rows(
-        conn,
-        "SELECT * FROM expression_node WHERE branch_id = ? AND kind = ? ORDER BY path",
-        (branch_id, FOLDER),
-    )
+        conn, "SELECT * FROM expression_node WHERE kind = ? ORDER BY path", (FOLDER,))
     return [r for r in rows
             if _RANK[expression_access(conn, principal, r["id"])] >= _RANK[WRITE]]
 
@@ -880,7 +976,7 @@ def node_expression(conn, principal, node_id):
     return json.loads(node["expr_json"])
 
 
-def visible_tree(conn, principal, branch_id):
+def visible_tree(conn, principal):
     """
     The branch's expression tree as nested dicts, pruned to what the principal
     may read.
@@ -890,8 +986,7 @@ def visible_tree(conn, principal, branch_id):
     unreachable, and grants made directly on a deep node would appear to do
     nothing.
     """
-    get_branch(conn, branch_id)
-    rows = _rows(conn, "SELECT * FROM expression_node WHERE branch_id = ? ORDER BY path", (branch_id,))
+    rows = _rows(conn, "SELECT * FROM expression_node ORDER BY path")
     by_id = {r["id"]: r for r in rows}
 
     def render(row):
@@ -923,9 +1018,7 @@ def grant_source_read(conn, principal, group_dn, source_branch_id, scope_dn=None
     """Let members of `group_dn` read source groups in a branch, or in a
     subtree of it when scope_dn is given."""
     _require_admin(principal, "grant source permissions")
-    branch = get_branch(conn, source_branch_id)
-    if branch["role"] != SOURCE:
-        raise Conflict("source permissions apply to source branches only")
+    branch = get_source_branch(conn, source_branch_id)
     if scope_dn is not None and not dn_within(scope_dn, branch["base_dn"]):
         raise Conflict("the scope DN is not inside that source branch")
 
@@ -1176,4 +1269,4 @@ def can_read_source_dn(conn, principal, dn):
 
 
 def readable_source_branches(conn, principal):
-    return [b for b in list_branches(conn, SOURCE) if source_access(conn, principal, b["id"])]
+    return [b for b in list_source_branches(conn) if source_access(conn, principal, b["id"])]

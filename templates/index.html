@@ -19,6 +19,10 @@
     <span>Set Builder</span>
   </div>
   <div class="topbar-right">
+    {% if user and user.is_admin %}
+    <a class="btn btn-ghost btn-small" href="/admin">Admin</a>
+    {% endif %}
+
     {% if user and user.is_admin and not (session_info and session_info.impersonating) %}
     <div class="impersonate-control">
       <button id="impersonate-toggle" class="btn btn-ghost btn-small" aria-haspopup="true">View as…</button>

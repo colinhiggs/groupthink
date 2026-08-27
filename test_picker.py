@@ -212,10 +212,9 @@ class TestSearch(Base):
         self.assertEqual(self.names(self.search(q="ou=eng/cn=platform")), ["platform"])
 
     def test_path_query_reaches_saved_expressions(self):
-        branch = self.client.get("/api/branches").get_json()["outputs"][0]["id"]
-        folder = self.client.post(f"/api/branches/{branch}/nodes",
+        folder = self.client.post("/api/nodes",
                                   json={"kind": "folder", "name": "access"}).get_json()["id"]
-        self.client.post(f"/api/branches/{branch}/nodes", json={
+        self.client.post("/api/nodes", json={
             "kind": "expression", "name": "vpn-eng", "parent_id": folder,
             "expression": {"type": "group", "dn": f"cn=engineering,{GROUPS_BASE}", "name": "engineering"}})
         self.assertEqual(self.names(self.search(q="access/vpn-eng")), ["vpn-eng"])
@@ -227,8 +226,7 @@ class TestSearch(Base):
         self.assertEqual(row["path"], "eng")
 
     def test_facets_split_the_two_kinds(self):
-        branch = self.client.get("/api/branches").get_json()["outputs"][0]["id"]
-        self.client.post(f"/api/branches/{branch}/nodes", json={
+        self.client.post("/api/nodes", json={
             "kind": "expression", "name": "eng-saved",
             "expression": {"type": "group", "dn": f"cn=engineering,{GROUPS_BASE}", "name": "engineering"},
         })
@@ -255,11 +253,10 @@ class TestSearch(Base):
         self.assertGreater(len(data["results"]), 0)
 
     def test_cycle_forming_expressions_are_excluded(self):
-        branch = self.client.get("/api/branches").get_json()["outputs"][0]["id"]
         g = {"type": "group", "dn": f"cn=engineering,{GROUPS_BASE}", "name": "engineering"}
-        a = self.client.post(f"/api/branches/{branch}/nodes",
+        a = self.client.post("/api/nodes",
                              json={"kind": "expression", "name": "alpha", "expression": g}).get_json()["id"]
-        self.client.post(f"/api/branches/{branch}/nodes", json={
+        self.client.post("/api/nodes", json={
             "kind": "expression", "name": "beta",
             "expression": {"type": "ref", "node_id": a, "name": "alpha"}})
 
@@ -282,7 +279,7 @@ class TestPermissionFiltering(Base):
         self.store, self.db = store, db
         conn = db.connect()
         admin = store.Principal.create("system", [ADMIN_GROUP])
-        src = [b for b in store.list_branches(conn, store.SOURCE)][0]
+        src = store.list_source_branches(conn)[0]
         # Bob may read only ou=eng, not the whole source branch.
         store.grant_source_read(conn, admin, "cn=on-call,ou=groups,dc=example,dc=com",
                                 src["id"], scope_dn=ENG_OU)
@@ -326,9 +323,8 @@ class TestPermissionFiltering(Base):
 
 
 class TestBrowse(Base):
-    def test_roots_include_sources_and_expression_branches(self):
-        branch = self.client.get("/api/branches").get_json()["outputs"][0]["id"]
-        self.client.post(f"/api/branches/{branch}/nodes", json={
+    def test_roots_include_sources_and_the_set_tree(self):
+        self.client.post("/api/nodes", json={
             "kind": "expression", "name": "saved",
             "expression": {"type": "group", "dn": f"cn=engineering,{GROUPS_BASE}", "name": "engineering"}})
         roots = self.client.get("/api/browse").get_json()["children"]
@@ -367,8 +363,7 @@ class TestBrowse(Base):
 
 class TestResolveRecents(Base):
     def test_valid_entries_come_back_in_order_and_stale_ones_vanish(self):
-        branch = self.client.get("/api/branches").get_json()["outputs"][0]["id"]
-        node = self.client.post(f"/api/branches/{branch}/nodes", json={
+        node = self.client.post("/api/nodes", json={
             "kind": "expression", "name": "saved",
             "expression": {"type": "group", "dn": f"cn=engineering,{GROUPS_BASE}", "name": "engineering"}
         }).get_json()["id"]
@@ -383,11 +378,10 @@ class TestResolveRecents(Base):
         self.assertEqual([i["name"] for i in items], ["saved", "engineering"])
 
     def test_recents_drop_out_when_they_would_be_circular(self):
-        branch = self.client.get("/api/branches").get_json()["outputs"][0]["id"]
         g = {"type": "group", "dn": f"cn=engineering,{GROUPS_BASE}", "name": "engineering"}
-        a = self.client.post(f"/api/branches/{branch}/nodes",
+        a = self.client.post("/api/nodes",
                              json={"kind": "expression", "name": "alpha", "expression": g}).get_json()["id"]
-        b = self.client.post(f"/api/branches/{branch}/nodes", json={
+        b = self.client.post("/api/nodes", json={
             "kind": "expression", "name": "beta",
             "expression": {"type": "ref", "node_id": a, "name": "alpha"}}).get_json()["id"]
 
@@ -411,7 +405,6 @@ class TestResolveRecents(Base):
 class TestSaveLocations(Base):
     def setUp(self):
         super().setUp()
-        self.branch = self.client.get("/api/branches").get_json()["outputs"][0]["id"]
         self.expr = {"type": "group", "dn": f"cn=engineering,{GROUPS_BASE}", "name": "engineering"}
 
     def locations(self, q=""):
@@ -421,27 +414,27 @@ class TestSaveLocations(Base):
         return res.get_json()["locations"]
 
     def save(self, name, folder_path, **extra):
-        return self.client.post(f"/api/branches/{self.branch}/nodes", json={
+        return self.client.post("/api/nodes", json={
             "kind": "expression", "name": name, "expression": self.expr,
             "folder_path": folder_path, **extra})
 
-    def test_branch_root_is_offered_to_an_admin(self):
+    def test_tree_root_is_offered_to_an_admin(self):
         locs = self.locations()
         self.assertTrue(any(l["segments"] == [] for l in locs))
 
     def test_existing_folders_are_offered_with_their_paths(self):
-        f = self.client.post(f"/api/branches/{self.branch}/nodes",
+        f = self.client.post("/api/nodes",
                              json={"kind": "folder", "name": "access"}).get_json()["id"]
-        self.client.post(f"/api/branches/{self.branch}/nodes",
+        self.client.post("/api/nodes",
                          json={"kind": "folder", "name": "team", "parent_id": f})
         paths = {"/".join(l["segments"]) for l in self.locations()}
         self.assertIn("access", paths)
         self.assertIn("access/team", paths)
 
     def test_locations_are_searchable_by_canonical_path(self):
-        f = self.client.post(f"/api/branches/{self.branch}/nodes",
+        f = self.client.post("/api/nodes",
                              json={"kind": "folder", "name": "access"}).get_json()["id"]
-        self.client.post(f"/api/branches/{self.branch}/nodes",
+        self.client.post("/api/nodes",
                          json={"kind": "folder", "name": "team", "parent_id": f})
         found = {"/".join(l["segments"]) for l in self.locations("access/team")}
         self.assertEqual(found, {"access/team"})
@@ -475,7 +468,7 @@ class TestSaveLocations(Base):
         self.assertEqual(len(made), 1, "a second folder differing only in case was created")
 
     def test_saving_to_an_existing_path_still_works(self):
-        f = self.client.post(f"/api/branches/{self.branch}/nodes",
+        f = self.client.post("/api/nodes",
                              json={"kind": "folder", "name": "access"}).get_json()["id"]
         res = self.save("here", ["access"])
         self.assertEqual(res.status_code, 201)
@@ -492,9 +485,9 @@ class TestSaveLocations(Base):
         self.assertEqual(again.status_code, 409)
 
     def test_parent_id_still_works(self):
-        f = self.client.post(f"/api/branches/{self.branch}/nodes",
+        f = self.client.post("/api/nodes",
                              json={"kind": "folder", "name": "access"}).get_json()["id"]
-        res = self.client.post(f"/api/branches/{self.branch}/nodes", json={
+        res = self.client.post("/api/nodes", json={
             "kind": "expression", "name": "byparent", "expression": self.expr, "parent_id": f})
         self.assertEqual(res.status_code, 201)
 
@@ -505,15 +498,14 @@ class TestSaveLocationPermissions(Base):
 
     def setUp(self):
         super().setUp()
-        self.branch = self.client.get("/api/branches").get_json()["outputs"][0]["id"]
         self.expr = {"type": "group", "dn": f"cn=engineering,{GROUPS_BASE}", "name": "engineering"}
-        # A folder Bob owns, inside a branch he has no rights over.
-        self.owned = self.client.post(f"/api/branches/{self.branch}/nodes", json={
+        # A folder Bob owns, in a tree he has no rights over.
+        self.owned = self.client.post("/api/nodes", json={
             "kind": "folder", "name": "bobs-area", "owner_dn": BOB}).get_json()["id"]
         import db, store
         conn = db.connect()
         admin = store.Principal.create("system", [ADMIN_GROUP])
-        src = store.list_branches(conn, store.SOURCE)[0]
+        src = store.list_source_branches(conn)[0]
         store.grant_source_read(conn, admin, "cn=on-call,ou=groups,dc=example,dc=com", src["id"])
         conn.commit(); conn.close()
 
@@ -521,16 +513,16 @@ class TestSaveLocationPermissions(Base):
         self.client.post("/auth/logout")
         self.client.post("/auth/mock/login", data={"user_dn": BOB})
 
-    def test_non_admin_cannot_create_at_the_branch_root_via_a_path(self):
+    def test_non_admin_cannot_create_at_the_top_of_the_tree_via_a_path(self):
         self.as_bob()
-        res = self.client.post(f"/api/branches/{self.branch}/nodes", json={
+        res = self.client.post("/api/nodes", json={
             "kind": "expression", "name": "sneaky", "expression": self.expr,
             "folder_path": ["brand-new-top-level"]})
         self.assertEqual(res.status_code, 403)
 
     def test_non_admin_can_create_below_a_folder_they_own(self):
         self.as_bob()
-        res = self.client.post(f"/api/branches/{self.branch}/nodes", json={
+        res = self.client.post("/api/nodes", json={
             "kind": "expression", "name": "mine", "expression": self.expr,
             "folder_path": ["bobs-area", "sub"]})
         self.assertEqual(res.status_code, 201, res.get_json())
@@ -538,7 +530,7 @@ class TestSaveLocationPermissions(Base):
     def test_refused_path_leaves_no_half_built_folders(self):
         self.as_bob()
         before = {l["label"] for l in self.client.get("/api/save-locations").get_json()["locations"]}
-        self.client.post(f"/api/branches/{self.branch}/nodes", json={
+        self.client.post("/api/nodes", json={
             "kind": "expression", "name": "nope", "expression": self.expr,
             "folder_path": ["nowhere", "deeper"]})
         after = {l["label"] for l in self.client.get("/api/save-locations").get_json()["locations"]}
@@ -549,7 +541,7 @@ class TestSaveLocationPermissions(Base):
         locs = self.client.get("/api/save-locations").get_json()["locations"]
         segs = {"/".join(l["segments"]) for l in locs}
         self.assertIn("bobs-area", segs)
-        self.assertNotIn("", segs)          # the branch root needs admin
+        self.assertNotIn("", segs)          # the top of the tree needs admin
 
 
 class TestUnboundedEndpointsAreGone(Base):

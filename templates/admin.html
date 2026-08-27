@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Administration — Set Builder</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
+      <circle cx="13" cy="16" r="9" fill="none" stroke="currentColor" stroke-width="2"/>
+      <circle cx="19" cy="16" r="9" fill="none" stroke="currentColor" stroke-width="2"/>
+    </svg>
+    <span>Set Builder</span>
+    <span class="topbar-section">Administration</span>
+  </div>
+  <div class="topbar-right">
+    <a class="btn btn-ghost btn-small" href="/">← Back to builder</a>
+    <div class="mode-pill {{ 'mode-mock' if mock_mode else 'mode-live' }}">
+      {{ 'mock directory' if mock_mode else 'live LDAP' }}
+    </div>
+  </div>
+</header>
+
+<main class="admin-page">
+  <p id="admin-status" class="admin-status" hidden></p>
+
+  <!-- Servers -->
+  <section class="admin-card">
+    <h2>Directory servers</h2>
+    <p class="hint admin-lead">
+      Bind passwords are never stored here. Name the environment variable that holds
+      one and the application reads it at connection time.
+    </p>
+    <div id="server-list" class="admin-list"><p class="muted">Loading…</p></div>
+
+    <details class="admin-add">
+      <summary>Add a server</summary>
+      <form id="server-form" class="admin-form">
+        <label>Name <input name="name" required placeholder="ldap1"></label>
+        <label>URI <input name="uri" required placeholder="ldaps://ldap1.example.com:636"></label>
+        <label>Bind DN <input name="bind_dn" placeholder="cn=setbuilder,ou=svc,dc=example,dc=com"></label>
+        <label>Password env var <input name="bind_password_env" placeholder="LDAP1_BIND_PASSWORD"></label>
+        <label class="admin-check"><input type="checkbox" name="start_tls"> Use StartTLS</label>
+        <button class="btn btn-small" type="submit">Add server</button>
+      </form>
+    </details>
+  </section>
+
+  <!-- Source branches -->
+  <section class="admin-card">
+    <h2>Source branches <span class="hint">where groups are read from</span></h2>
+    <div id="source-list" class="admin-list"><p class="muted">Loading…</p></div>
+
+    <details class="admin-add">
+      <summary>Add a source branch</summary>
+      <form id="source-form" class="admin-form">
+        <label>Server <select name="server_id" required></select></label>
+        <label>Label <input name="label" required placeholder="Corporate groups"></label>
+        <label>Base DN <input name="base_dn" required placeholder="ou=groups,dc=example,dc=com"></label>
+        <button class="btn btn-small" type="submit">Add source branch</button>
+      </form>
+    </details>
+  </section>
+
+  <!-- Output locations -->
+  <section class="admin-card">
+    <h2>Output locations <span class="hint">where evaluated groups are written</span></h2>
+    <p class="hint admin-lead">
+      A folder of the published set tree can be sent to one or more places in a
+      directory. Each holds real groups with fully evaluated memberships, under the
+      same names and the same hierarchy. Give a folder two locations and the same
+      groups are written to both.
+      <br>
+      Where a folder inside another has its own locations, the deeper one takes over
+      its subtree — so every group is written to exactly one place per chain.
+    </p>
+    <div id="output-list" class="admin-list"><p class="muted">Loading…</p></div>
+
+    <details class="admin-add">
+      <summary>Send a folder somewhere</summary>
+      <form id="output-form" class="admin-form">
+        <label>Folder <select name="node_id" required></select></label>
+        <label>Server <select name="server_id" required></select></label>
+        <label>Label <input name="label" required placeholder="Production directory"></label>
+        <label>Base DN <input name="base_dn" required placeholder="ou=sets,dc=example,dc=com"></label>
+        <button class="btn btn-small" type="submit">Add output location</button>
+      </form>
+    </details>
+
+    <div id="unpublished" class="admin-unpublished" hidden></div>
+  </section>
+</main>
+
+<script src="/static/admin.js"></script>
+</body>
+</html>

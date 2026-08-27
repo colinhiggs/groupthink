@@ -14,6 +14,10 @@ import store
 
 logging.basicConfig(level=logging.INFO)
 
+# The published set tree has no container above it, but a breadcrumb still
+# needs a word for where a saved expression lives.
+SET_TREE_LABEL = "Published sets"
+
 app = Flask(__name__)
 
 _cfg = config.current()
@@ -189,6 +193,241 @@ def index():
         user=principal_summary(),
         session_info=auth.session_summary(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Administration: servers, source branches, and output locations
+# ---------------------------------------------------------------------------
+#
+# Every route here is administrative. The store already refuses these
+# operations to anyone outside the configured admin group; the explicit check
+# is so a non-admin gets one clear refusal rather than a page that renders and
+# then fails on each action.
+
+def _require_admin_request():
+    principal = current_principal()
+    if not principal.is_admin:
+        raise store.PermissionDenied(
+            f"This page is for members of {config.current().admin_group}"
+        )
+    return principal
+
+
+@app.get("/admin")
+def admin_page():
+    try:
+        _require_admin_request()
+    except store.PermissionDenied as e:
+        return render_template("admin_denied.html", message=str(e)), 403
+    return render_template("admin.html", user=principal_summary(),
+                           session_info=auth.session_summary(),
+                           mock_mode=ldap_client.USE_MOCK)
+
+
+def _server_json(row):
+    return {
+        "id": row["id"], "name": row["name"], "uri": row["uri"],
+        "bind_dn": row["bind_dn"], "bind_password_env": row["bind_password_env"],
+        # Whether the named variable is actually set in this process. Reporting
+        # the name and its presence — never its value — turns "why can't it
+        # bind?" into something answerable from the page.
+        "bind_password_env_set": bool(row["bind_password_env"]
+                                      and os.environ.get(row["bind_password_env"])),
+        "start_tls": bool(row["start_tls"]),
+    }
+
+
+@app.get("/api/admin/overview")
+def api_admin_overview():
+    """Everything the admin page shows, in one request."""
+    _require_admin_request()
+    conn = get_conn()
+
+    servers = [_server_json(s) for s in store.list_servers(conn)]
+    server_names = {s["id"]: s["name"] for s in servers}
+
+    sources = []
+    for b in store.list_source_branches(conn):
+        grants = store.list_permissions(conn, source_branch_id=b["id"])
+        sources.append({
+            **_branch_json(b), "server_name": server_names.get(b["server_id"], ""),
+            "grants": [{"id": g["id"], "group_dn": g["group_dn"],
+                        "group_name": rdn_value(g["group_dn"]),
+                        "scope_dn": g["source_scope_dn"]} for g in grants],
+        })
+
+    # The publication plan answers "which published sets are stored where":
+    # one entry per folder that has output locations, with the nodes it covers.
+    plan = []
+    for entry in store.publication_plan(conn):
+        node = entry["node"]
+        plan.append({
+            "node_id": node["id"],
+            "name": node["name"],
+            "path": store.node_path_names(conn, node),
+            "locations": [{"id": loc["id"], "label": loc["label"], "base_dn": loc["base_dn"],
+                           "server_id": loc["server_id"],
+                           "server_name": server_names.get(loc["server_id"], "")}
+                          for loc in entry["locations"]],
+            "expression_count": len(entry["expressions"]),
+            "folder_count": len(entry["covered"]) - len(entry["expressions"]),
+        })
+
+    # Folders that could carry a location, so the page can offer them.
+    folders = [{"id": f["id"], "path": store.node_path_names(conn, f)}
+               for f in _all_folders(conn)]
+
+    # Expressions that no location covers are simply not published anywhere —
+    # worth saying out loud rather than leaving to be discovered.
+    unpublished = _unpublished_expressions(conn)
+
+    return jsonify({"servers": servers, "sources": sources,
+                    "publications": plan, "folders": folders,
+                    "unpublished": unpublished,
+                    "admin_group": config.current().admin_group})
+
+
+def _all_folders(conn):
+    return [r for r in store._rows(
+        conn, "SELECT * FROM expression_node WHERE kind = ? ORDER BY path", (store.FOLDER,))]
+
+
+def _unpublished_expressions(conn):
+    """Saved expressions with no output location covering them."""
+    covered = set()
+    for entry in store.publication_plan(conn):
+        covered.update(n["id"] for n in entry["expressions"])
+    out = []
+    for row in store._rows(
+            conn, "SELECT * FROM expression_node WHERE kind = ? ORDER BY path", (store.EXPRESSION,)):
+        if row["id"] not in covered:
+            out.append({"id": row["id"], "path": store.node_path_names(conn, row)})
+    return out
+
+
+@app.post("/api/admin/servers")
+def api_admin_add_server():
+    principal = _require_admin_request()
+    conn = get_conn()
+    body = request.get_json(force=True, silent=True) or {}
+    for field in ("name", "uri"):
+        if not (body.get(field) or "").strip():
+            return jsonify({"error": f"{field} is required"}), 400
+    server_id = store.add_server(
+        conn, principal, body["name"].strip(), body["uri"].strip(),
+        bind_dn=(body.get("bind_dn") or "").strip() or None,
+        bind_password_env=(body.get("bind_password_env") or "").strip() or None,
+        start_tls=bool(body.get("start_tls")))
+    conn.commit()
+    return jsonify({"id": server_id}), 201
+
+
+@app.put("/api/admin/servers/<int:server_id>")
+def api_admin_update_server(server_id):
+    principal = _require_admin_request()
+    conn = get_conn()
+    body = request.get_json(force=True, silent=True) or {}
+    fields = {}
+    for key in ("name", "uri", "bind_dn", "bind_password_env"):
+        if key in body:
+            fields[key] = (body[key] or "").strip() or None
+    if "start_tls" in body:
+        fields["start_tls"] = bool(body["start_tls"])
+    store.update_server(conn, principal, server_id, **fields)
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/admin/servers/<int:server_id>")
+def api_admin_delete_server(server_id):
+    principal = _require_admin_request()
+    conn = get_conn()
+    store.delete_server(conn, principal, server_id,
+                        force=request.args.get("force") == "1")
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/admin/source-branches")
+def api_admin_add_source_branch():
+    """Body: {server_id, base_dn, label}"""
+    principal = _require_admin_request()
+    conn = get_conn()
+    body = request.get_json(force=True, silent=True) or {}
+    for field in ("base_dn", "label"):
+        if not (body.get(field) or "").strip():
+            return jsonify({"error": f"{field} is required"}), 400
+    if body.get("server_id") is None:
+        return jsonify({"error": "server_id is required"}), 400
+
+    branch_id = store.add_source_branch(conn, principal, body["server_id"],
+                                        body["base_dn"].strip(), body["label"].strip())
+    conn.commit()
+    return jsonify({"id": branch_id}), 201
+
+
+@app.put("/api/admin/source-branches/<int:branch_id>")
+def api_admin_update_source_branch(branch_id):
+    principal = _require_admin_request()
+    conn = get_conn()
+    body = request.get_json(force=True, silent=True) or {}
+    store.update_source_branch(conn, principal, branch_id, (body.get("label") or "").strip())
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/admin/source-branches/<int:branch_id>")
+def api_admin_delete_source_branch(branch_id):
+    principal = _require_admin_request()
+    conn = get_conn()
+    store.delete_source_branch(conn, principal, branch_id)
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/admin/output-locations")
+def api_admin_add_output_location():
+    """
+    Body: {node_id, server_id, base_dn, label}
+
+    Sends a folder of the published set tree to a place in a directory. A folder
+    may have several; a folder nested inside one that already has locations
+    takes over its own subtree rather than adding to them.
+    """
+    principal = _require_admin_request()
+    conn = get_conn()
+    body = request.get_json(force=True, silent=True) or {}
+    for field in ("base_dn", "label"):
+        if not (body.get(field) or "").strip():
+            return jsonify({"error": f"{field} is required"}), 400
+    for field in ("node_id", "server_id"):
+        if body.get(field) is None:
+            return jsonify({"error": f"{field} is required"}), 400
+
+    location_id = store.add_output_location(
+        conn, principal, body["node_id"], body["server_id"],
+        body["base_dn"].strip(), body["label"].strip())
+    conn.commit()
+    return jsonify({"id": location_id}), 201
+
+
+@app.put("/api/admin/output-locations/<int:location_id>")
+def api_admin_update_output_location(location_id):
+    principal = _require_admin_request()
+    conn = get_conn()
+    body = request.get_json(force=True, silent=True) or {}
+    store.update_output_location(conn, principal, location_id, (body.get("label") or "").strip())
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/admin/output-locations/<int:location_id>")
+def api_admin_delete_output_location(location_id):
+    principal = _require_admin_request()
+    conn = get_conn()
+    store.delete_output_location(conn, principal, location_id)
+    conn.commit()
+    return jsonify({"ok": True})
 
 
 # ---------------------------------------------------------------------------
@@ -432,23 +671,20 @@ def _search_expressions(conn, principal, query, limit, for_node):
     """Matching saved expressions, minus anything that would be circular."""
     forbidden = (store.forbidden_reference_targets(conn, for_node)
                  if for_node is not None else set())
-    branches = {b["id"]: b["label"] for b in store.list_branches(conn, store.OUTPUT)}
     results = []
     for node_id, entry in store.accessible_expression_index(conn, principal).items():
         row = entry["row"]
         if row["kind"] != store.EXPRESSION or node_id in forbidden:
             continue
         path = " / ".join(entry["path_names"][:-1])
-        label = branches.get(row["branch_id"], "")
-        # An expression's canonical path is its output branch followed by the
-        # folders it sits in — the same shape a group's DN gives.
-        segments = ([label] if label else []) + entry["path_names"]
-        score = _match_score(row["name"], path, query, segments)
+        # An expression's canonical path is simply the folders it sits in — the
+        # same shape a group's DN gives, with no container above it.
+        score = _match_score(row["name"], path, query, entry["path_names"])
         if score is None:
             continue
         results.append({
             "kind": "expression", "node_id": node_id, "name": row["name"],
-            "path": path, "source": branches.get(row["branch_id"], ""),
+            "path": path, "source": SET_TREE_LABEL,
             "access": entry["access"], "description": row["description"],
             "_score": score,
         })
@@ -494,8 +730,8 @@ def api_browse():
     One level of the browse tree.
 
     `node` is an opaque id from a previous response — 'src:<branch>:<dn>' or
-    'exp:<branch>:<node_id>'. Without it, the roots are returned: one per
-    readable source branch and one per output branch holding expressions.
+    'exp::<node_id>'. Without it, the roots are returned: one per readable
+    source branch, plus the published set tree.
     """
     conn, principal = get_conn(), current_principal()
     node = request.args.get("node")
@@ -505,19 +741,16 @@ def api_browse():
         for b in store.readable_source_branches(conn, principal):
             roots.append({"id": f"src:{b['id']}:{b['base_dn']}", "name": b["label"],
                           "type": "container", "source": b["label"], "expandable": True})
-        index = store.accessible_expression_index(conn, principal)
-        used_branches = {e["row"]["branch_id"] for e in index.values()}
-        for b in store.list_branches(conn, store.OUTPUT):
-            if b["id"] in used_branches and b["mirror_of_id"] is None:
-                roots.append({"id": f"exp:{b['id']}:", "name": b["label"],
-                              "type": "container", "source": b["label"], "expandable": True})
+        if store.accessible_expression_index(conn, principal):
+            roots.append({"id": "exp::", "name": SET_TREE_LABEL, "type": "container",
+                          "source": SET_TREE_LABEL, "expandable": True})
         return jsonify({"children": roots})
 
     scope, _, rest = node.partition(":")
     branch_id, _, target = rest.partition(":")
-    branch = store.get_branch(conn, int(branch_id))
 
     if scope == "src":
+        branch = store.get_source_branch(conn, int(branch_id))
         if not store.source_access(conn, principal, branch["id"]):
             raise store.PermissionDenied("You cannot read that source branch")
         if not store.can_read_source_dn(conn, principal, target) and target != branch["base_dn"]:
@@ -543,14 +776,14 @@ def api_browse():
         children = []
         for node_id, entry in index.items():
             row = entry["row"]
-            if row["branch_id"] != branch["id"] or row["parent_id"] != parent_id:
+            if row["parent_id"] != parent_id:
                 continue
             if row["kind"] == store.EXPRESSION and node_id in forbidden:
                 continue
             children.append({
-                "id": f"exp:{branch['id']}:{node_id}", "name": row["name"],
+                "id": f"exp::{node_id}", "name": row["name"],
                 "type": "folder" if row["kind"] == store.FOLDER else "expression",
-                "node_id": node_id, "source": branch["label"],
+                "node_id": node_id, "source": SET_TREE_LABEL,
                 "expandable": row["kind"] == store.FOLDER,
                 # Lets the browser show the permissions control only where the
                 # server would actually allow a change.
@@ -602,7 +835,6 @@ def api_resolve_leaves():
     if wanted_nodes:
         forbidden = (store.forbidden_reference_targets(conn, for_node)
                      if for_node is not None else set())
-        branches = {b["id"]: b["label"] for b in store.list_branches(conn, store.OUTPUT)}
         index = store.accessible_expression_index(conn, principal)
         for node_id in wanted_nodes:
             entry = index.get(node_id)
@@ -611,7 +843,7 @@ def api_resolve_leaves():
             resolved[("expression", node_id)] = {
                 "kind": "expression", "node_id": node_id, "name": entry["row"]["name"],
                 "path": " / ".join(entry["path_names"][:-1]),
-                "source": branches.get(entry["row"]["branch_id"], ""),
+                "source": SET_TREE_LABEL,
                 "access": entry["access"],
             }
 
@@ -715,10 +947,7 @@ def _branch_json(row):
         "id": row["id"],
         "server_id": row["server_id"],
         "base_dn": row["base_dn"],
-        "role": row["role"],
         "label": row["label"],
-        "mirror_of_id": row["mirror_of_id"],
-        "is_mirror": row["mirror_of_id"] is not None,
     }
 
 
@@ -726,10 +955,8 @@ def _branch_json(row):
 def api_branches():
     conn, principal = get_conn(), current_principal()
     sources = [_branch_json(b) for b in store.readable_source_branches(conn, principal)]
-    outputs = [_branch_json(b) for b in store.list_branches(conn, store.OUTPUT)]
-    for b in outputs:
-        b["publishes_to"] = [t["id"] for t in store.publication_targets(conn, b["id"])]
-    return jsonify({"sources": sources, "outputs": outputs, "is_admin": principal.is_admin})
+    return jsonify({"sources": sources, "set_tree": SET_TREE_LABEL,
+                    "is_admin": principal.is_admin})
 
 
 @app.get("/api/save-locations")
@@ -747,31 +974,26 @@ def api_save_locations():
     limit = max(1, min(request.args.get("limit", default=50, type=int),
                        ldap_client.MAX_SEARCH_LIMIT))
 
-    branch_labels = {b["id"]: b["label"] for b in store.list_primary_output_branches(conn)}
     locations = []
     if principal.is_admin:
-        for branch_id, label in branch_labels.items():
-            locations.append({"branch_id": branch_id, "segments": [],
-                              "label": label, "path": ""})
+        # The top of the tree, where only an administrator may create.
+        locations.append({"segments": [], "label": SET_TREE_LABEL, "path": ""})
 
     for entry in store.accessible_expression_index(conn, principal).values():
         row = entry["row"]
         if row["kind"] != store.FOLDER or entry["access"] != store.WRITE:
             continue
-        if row["branch_id"] not in branch_labels:
-            continue
         names = entry["path_names"]
         locations.append({
-            "branch_id": row["branch_id"], "segments": names,
-            "label": " / ".join([branch_labels[row["branch_id"]]] + names),
+            "segments": names,
+            "label": " / ".join([SET_TREE_LABEL] + names),
             "path": " / ".join(names),
         })
 
     scored = []
     for loc in locations:
-        label = branch_labels[loc["branch_id"]]
-        leaf = loc["segments"][-1] if loc["segments"] else label
-        segments = [label] + loc["segments"]
+        leaf = loc["segments"][-1] if loc["segments"] else SET_TREE_LABEL
+        segments = [SET_TREE_LABEL] + loc["segments"]
         score = _match_score(leaf, loc["path"], query, segments)
         if score is None:
             continue
@@ -782,18 +1004,18 @@ def api_save_locations():
                     "truncated": len(scored) > limit})
 
 
-@app.get("/api/branches/<int:branch_id>/tree")
-def api_branch_tree(branch_id):
+@app.get("/api/tree")
+def api_tree():
     conn, principal = get_conn(), current_principal()
-    return jsonify({"tree": store.visible_tree(conn, principal, branch_id)})
+    return jsonify({"tree": store.visible_tree(conn, principal)})
 
 
-@app.post("/api/branches/<int:branch_id>/nodes")
-def api_create_node(branch_id):
+@app.post("/api/nodes")
+def api_create_node():
     """
     Body: {kind, name, parent_id? | folder_path?, expression?, owner_dn?, description?}
 
-    `folder_path` is a list of folder names from the branch root — the same
+    `folder_path` is a list of folder names from the top of the tree — the same
     hierarchy the location picker shows. Any that do not exist yet are created
     on the way down, so saving into a new area is one action rather than
     "make the folder, then come back and save". Every folder created goes
@@ -810,14 +1032,14 @@ def api_create_node(branch_id):
     parent_id = body.get("parent_id")
     if body.get("folder_path") is not None:
         parent_id = store.resolve_folder_path(
-            conn, principal, branch_id, body["folder_path"], create=True)
+            conn, principal, body["folder_path"], create=True)
 
     common = dict(parent_id=parent_id, owner_dn=body.get("owner_dn"),
                   description=body.get("description"))
     if kind == store.FOLDER:
-        node_id = store.create_folder(conn, principal, branch_id, name, **common)
+        node_id = store.create_folder(conn, principal, name, **common)
     else:
-        node_id = store.create_expression(conn, principal, branch_id, name,
+        node_id = store.create_expression(conn, principal, name,
                                           body.get("expression"), **common)
     conn.commit()
     return jsonify({"id": node_id}), 201
@@ -830,7 +1052,6 @@ def api_get_node(node_id):
     store.require_expression_access(conn, principal, node_id, store.READ)
     return jsonify({
         "id": node["id"],
-        "branch_id": node["branch_id"],
         "parent_id": node["parent_id"],
         "name": node["name"],
         "kind": node["kind"],
@@ -924,7 +1145,6 @@ def api_node_access(node_id):
     prov = store.access_provenance(conn, node_id)
     node = prov["node"]
     your_access = store.expression_access(conn, principal, node_id)
-    branches = {b["id"]: b["label"] for b in store.list_branches(conn, store.OUTPUT)}
 
     def named(dn):
         return {"dn": dn, "name": rdn_value(dn)}
@@ -932,7 +1152,7 @@ def api_node_access(node_id):
     return jsonify({
         "node": {
             "id": node["id"], "name": node["name"], "kind": node["kind"],
-            "branch": branches.get(node["branch_id"], ""),
+            "branch": SET_TREE_LABEL,
             "path": store.node_path_names(conn, node),
         },
         "owner": named(prov["owner_dn"]),
@@ -1051,9 +1271,13 @@ def api_revoke_permission(permission_id):
 
 def seed_mock_directory():
     """
-    Give the mock directory one source branch and one output branch, so a fresh
-    checkout can actually save something. Only runs against the mock directory
-    and only while the database has no servers in it.
+    Give the mock directory one source branch to read from, so a fresh checkout
+    can actually build something. Only runs against the mock directory and only
+    while the database has no servers in it.
+
+    No output location is seeded: where evaluated groups get written is a real
+    decision about a real directory, and guessing one would be worse than
+    leaving the admin page to say there is nowhere yet.
     """
     if not ldap_client.USE_MOCK:
         return
@@ -1062,8 +1286,7 @@ def seed_mock_directory():
             return
         admin = store.Principal.create("system", [config.current().admin_group])
         server = store.add_server(conn, admin, "mock", "ldap://mock.example.com")
-        store.add_branch(conn, admin, server, "ou=groups,dc=example,dc=com", store.SOURCE, "Mock groups")
-        store.add_branch(conn, admin, server, "ou=sets,dc=example,dc=com", store.OUTPUT, "Published sets")
+        store.add_source_branch(conn, admin, server, "ou=groups,dc=example,dc=com", "Mock groups")
 
 
 db.bootstrap()

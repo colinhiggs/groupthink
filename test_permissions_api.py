@@ -44,7 +44,6 @@ class Base(unittest.TestCase):
         self.app_module = _fresh_app()
         self.client = self.app_module.app.test_client()
         self.client.post("/auth/mock/login", data={"user_dn": ALICE})
-        self.branch = self.client.get("/api/branches").get_json()["outputs"][0]["id"]
         self.expr = {"type": "group", "dn": ENG, "name": "engineering"}
 
         self.top = self.mkfolder("area")
@@ -55,12 +54,12 @@ class Base(unittest.TestCase):
         body = {"kind": "folder", "name": name, "parent_id": parent}
         if owner:
             body["owner_dn"] = owner
-        r = self.client.post(f"/api/branches/{self.branch}/nodes", json=body)
+        r = self.client.post("/api/nodes", json=body)
         self.assertEqual(r.status_code, 201, r.get_json())
         return r.get_json()["id"]
 
     def mkexpr(self, name, parent=None):
-        r = self.client.post(f"/api/branches/{self.branch}/nodes", json={
+        r = self.client.post("/api/nodes", json={
             "kind": "expression", "name": name, "parent_id": parent, "expression": self.expr})
         self.assertEqual(r.status_code, 201, r.get_json())
         return r.get_json()["id"]
@@ -200,7 +199,7 @@ class TestGranteeValidation(Base):
     def test_source_grants_validate_the_grantee(self):
         import db, store
         conn = db.connect()
-        src = store.list_branches(conn, store.SOURCE)[0]["id"]
+        src = store.list_source_branches(conn)[0]["id"]
         conn.close()
         self.assertEqual(self.client.post("/api/permissions", json={
             "group_dn": GHOST, "source_branch_id": src}).status_code, 409)

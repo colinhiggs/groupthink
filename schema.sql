@@ -1,18 +1,27 @@
 -- Set Builder persistence schema (SQLite).
 --
--- Four tables:
+-- The model in one paragraph: groups are read from SOURCE BRANCHES on LDAP
+-- servers; expressions built from them are saved in the PUBLISHED SET TREE,
+-- which is application data and lives only here; and a folder of that tree can
+-- name one or more OUTPUT LOCATIONS, which are places in LDAP where its
+-- contents get materialised as real groups with fully evaluated memberships,
+-- under the same names and the same hierarchy.
 --
---   ldap_server       a directory we talk to, source or destination
---   directory_branch  a base DN on one of those servers; either a SOURCE of
---                     groups to build expressions from, or an OUTPUT that
---                     published groups get written into. An output branch is
---                     either a primary or a mirror of exactly one primary.
---   expression_node   the saved set expressions, as a tree. Folders become OUs
---                     and expressions become groups when published, so this
---                     table *is* the shape of the output subtree.
---   permission        which group may read which source subtree, and which
---                     group may read or write which part of the expression
---                     tree. Both kinds of grant are inherited by descendants.
+--   ldap_server        a directory we talk to, for reading or for writing
+--   source_branch      a base DN to read groups from
+--   expression_node    the published set tree: folders and saved expressions
+--   output_location    where a folder of that tree is written out to
+--   permission         who may read a source subtree, and who may read or
+--                      write part of the published set tree
+--   expression_dependency  which saved expressions read which others
+--
+-- A folder with two output locations is published to both, which is what
+-- "mirroring" means here — it is a property of the tree, not a relationship
+-- between two LDAP branches.
+--
+-- Where a folder inside another folder has its own locations, the deeper one
+-- wins for its subtree: every group is written once per location chain, and the
+-- enclosing location receives everything except that subtree.
 --
 -- Rules that SQLite's CHECK cannot express (they need to look at other rows)
 -- are enforced by the triggers at the bottom, so they hold no matter who is
@@ -39,10 +48,10 @@ CREATE TABLE IF NOT EXISTS ldap_server (
 
 
 -- ---------------------------------------------------------------------------
--- Branches
+-- Source branches
 -- ---------------------------------------------------------------------------
 
-CREATE TABLE IF NOT EXISTS directory_branch (
+CREATE TABLE IF NOT EXISTS source_branch (
     id            INTEGER PRIMARY KEY,
     server_id     INTEGER NOT NULL REFERENCES ldap_server(id) ON DELETE CASCADE,
     base_dn       TEXT    NOT NULL,
@@ -50,33 +59,25 @@ CREATE TABLE IF NOT EXISTS directory_branch (
     -- rather than computed so DN matching is indexable, and kept alongside the
     -- original because that is what we hand back to the server verbatim.
     base_dn_key   TEXT    NOT NULL,
-    role          TEXT    NOT NULL CHECK (role IN ('source', 'output')),
     label         TEXT    NOT NULL,
-
-    -- Output branches only. NULL means this branch is a primary; otherwise it
-    -- names the primary whose group tree this branch mirrors verbatim.
-    mirror_of_id  INTEGER REFERENCES directory_branch(id) ON DELETE RESTRICT,
-
     created_at    TEXT    NOT NULL DEFAULT (datetime('now')),
-
-    UNIQUE (server_id, base_dn),
-    CHECK (mirror_of_id IS NULL OR role = 'output')
+    UNIQUE (server_id, base_dn)
 );
 
-CREATE INDEX IF NOT EXISTS idx_branch_role      ON directory_branch(role);
-CREATE INDEX IF NOT EXISTS idx_branch_mirror_of ON directory_branch(mirror_of_id);
-
 
 -- ---------------------------------------------------------------------------
--- Saved set expressions
+-- The published set tree
 -- ---------------------------------------------------------------------------
+--
+-- One tree. Its top-level folders are its branches; there is no container above
+-- them, because a container that only ever held one tree was a concept with
+-- nothing to distinguish.
 
 CREATE TABLE IF NOT EXISTS expression_node (
     id          INTEGER PRIMARY KEY,
-    branch_id   INTEGER NOT NULL REFERENCES directory_branch(id) ON DELETE CASCADE,
     parent_id   INTEGER REFERENCES expression_node(id) ON DELETE CASCADE,
 
-    -- The OU (folder) or CN (expression) component this node publishes as.
+    -- The OU (folder) or CN (expression) this node publishes as.
     name        TEXT    NOT NULL,
     kind        TEXT    NOT NULL CHECK (kind IN ('folder', 'expression')),
 
@@ -86,7 +87,7 @@ CREATE TABLE IF NOT EXISTS expression_node (
     owner_key   TEXT    NOT NULL,
 
     -- The set expression tree, as the JSON the browser builds. Folders have no
-    -- expression of their own; they exist to give the output tree its shape.
+    -- expression of their own; they exist to give the tree its shape.
     expr_json   TEXT,
 
     description TEXT,
@@ -103,16 +104,44 @@ CREATE TABLE IF NOT EXISTS expression_node (
         OR (kind = 'expression' AND expr_json IS NOT NULL))
 );
 
--- Siblings must not collide, or the published OU tree would too. SQLite treats
--- NULLs as distinct in a UNIQUE constraint, so roots need their own index.
+-- Siblings must not collide, or the published hierarchy would too. SQLite
+-- treats NULLs as distinct in a UNIQUE constraint, so roots need their own.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_node_sibling_name
     ON expression_node(parent_id, name) WHERE parent_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_node_root_name
-    ON expression_node(branch_id, name) WHERE parent_id IS NULL;
+    ON expression_node(name) WHERE parent_id IS NULL;
 
-CREATE INDEX IF NOT EXISTS idx_node_branch ON expression_node(branch_id);
 CREATE INDEX IF NOT EXISTS idx_node_parent ON expression_node(parent_id);
 CREATE INDEX IF NOT EXISTS idx_node_path   ON expression_node(path);
+
+
+-- ---------------------------------------------------------------------------
+-- Output locations
+-- ---------------------------------------------------------------------------
+--
+-- Where a folder's contents are written as real, fully evaluated groups. A
+-- folder may have several, and each is an independent destination — two
+-- locations on one folder is how the same groups end up in two directories.
+--
+-- ON DELETE RESTRICT on server_id: a server that something publishes to cannot
+-- be deleted out from under it.
+
+CREATE TABLE IF NOT EXISTS output_location (
+    id           INTEGER PRIMARY KEY,
+    node_id      INTEGER NOT NULL REFERENCES expression_node(id) ON DELETE CASCADE,
+    server_id    INTEGER NOT NULL REFERENCES ldap_server(id) ON DELETE RESTRICT,
+    base_dn      TEXT    NOT NULL,
+    base_dn_key  TEXT    NOT NULL,
+    label        TEXT    NOT NULL,
+    created_at   TEXT    NOT NULL DEFAULT (datetime('now')),
+
+    -- One destination cannot be claimed twice, by the same folder or another:
+    -- two folders writing to one base DN would fight over its contents.
+    UNIQUE (server_id, base_dn_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_output_node   ON output_location(node_id);
+CREATE INDEX IF NOT EXISTS idx_output_server ON output_location(server_id);
 
 
 -- ---------------------------------------------------------------------------
@@ -155,7 +184,7 @@ CREATE TABLE IF NOT EXISTS permission (
 
     -- Source scope: a source branch, optionally narrowed to a subtree of it.
     -- NULL source_scope_dn means the whole branch.
-    source_branch_id   INTEGER REFERENCES directory_branch(id) ON DELETE CASCADE,
+    source_branch_id   INTEGER REFERENCES source_branch(id) ON DELETE CASCADE,
     source_scope_dn    TEXT,
     source_scope_key   TEXT,
 
@@ -195,54 +224,14 @@ CREATE INDEX IF NOT EXISTS idx_perm_source ON permission(source_branch_id);
 -- Cross-row invariants
 -- ---------------------------------------------------------------------------
 
--- A mirror must point at a branch that is itself an output *primary*. This
--- rules out mirroring a source branch, mirroring a mirror (which would make
--- the replication order ambiguous), and mirroring a row that does not exist.
-CREATE TRIGGER IF NOT EXISTS trg_branch_mirror_target_insert
-BEFORE INSERT ON directory_branch
-FOR EACH ROW WHEN NEW.mirror_of_id IS NOT NULL
-BEGIN
-    SELECT RAISE(ABORT, 'a mirror must point at a primary output branch')
-    WHERE NOT EXISTS (
-        SELECT 1 FROM directory_branch
-        WHERE id = NEW.mirror_of_id AND role = 'output' AND mirror_of_id IS NULL
-    );
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_branch_mirror_target_update
-BEFORE UPDATE ON directory_branch
-FOR EACH ROW WHEN NEW.mirror_of_id IS NOT NULL
-BEGIN
-    SELECT RAISE(ABORT, 'a branch cannot mirror itself')
-    WHERE NEW.mirror_of_id = NEW.id;
-
-    SELECT RAISE(ABORT, 'a mirror must point at a primary output branch')
-    WHERE NOT EXISTS (
-        SELECT 1 FROM directory_branch
-        WHERE id = NEW.mirror_of_id AND role = 'output' AND mirror_of_id IS NULL
-    );
-
-    -- Demoting a primary that other branches mirror would orphan them.
-    SELECT RAISE(ABORT, 'this branch has mirrors and cannot become one')
-    WHERE EXISTS (SELECT 1 FROM directory_branch WHERE mirror_of_id = NEW.id);
-END;
-
--- Expressions live only in a primary output branch. A mirror's contents are
--- derived from its primary, so giving it its own tree would be a contradiction.
+-- Only a folder can contain other nodes.
 CREATE TRIGGER IF NOT EXISTS trg_node_placement_insert
 BEFORE INSERT ON expression_node
-FOR EACH ROW
+FOR EACH ROW WHEN NEW.parent_id IS NOT NULL
 BEGIN
-    SELECT RAISE(ABORT, 'expressions belong to a primary output branch')
+    SELECT RAISE(ABORT, 'parent must be a folder')
     WHERE NOT EXISTS (
-        SELECT 1 FROM directory_branch
-        WHERE id = NEW.branch_id AND role = 'output' AND mirror_of_id IS NULL
-    );
-
-    SELECT RAISE(ABORT, 'parent must be a folder in the same branch')
-    WHERE NEW.parent_id IS NOT NULL AND NOT EXISTS (
-        SELECT 1 FROM expression_node
-        WHERE id = NEW.parent_id AND kind = 'folder' AND branch_id = NEW.branch_id
+        SELECT 1 FROM expression_node WHERE id = NEW.parent_id AND kind = 'folder'
     );
 END;
 
@@ -250,30 +239,43 @@ CREATE TRIGGER IF NOT EXISTS trg_node_placement_update
 BEFORE UPDATE ON expression_node
 FOR EACH ROW
 BEGIN
-    SELECT RAISE(ABORT, 'expressions belong to a primary output branch')
-    WHERE NOT EXISTS (
-        SELECT 1 FROM directory_branch
-        WHERE id = NEW.branch_id AND role = 'output' AND mirror_of_id IS NULL
-    );
-
-    SELECT RAISE(ABORT, 'parent must be a folder in the same branch')
+    SELECT RAISE(ABORT, 'parent must be a folder')
     WHERE NEW.parent_id IS NOT NULL AND NOT EXISTS (
-        SELECT 1 FROM expression_node
-        WHERE id = NEW.parent_id AND kind = 'folder' AND branch_id = NEW.branch_id
+        SELECT 1 FROM expression_node WHERE id = NEW.parent_id AND kind = 'folder'
     );
 
     SELECT RAISE(ABORT, 'a node cannot be its own parent')
     WHERE NEW.parent_id = NEW.id;
 END;
 
--- Source grants must name a source branch; expression grants must not.
+-- An output location writes a hierarchy under a base DN, so it belongs to a
+-- folder. An expression is a single group; it is published inside whichever
+-- folder's location covers it.
+CREATE TRIGGER IF NOT EXISTS trg_output_folder_only_insert
+BEFORE INSERT ON output_location
+FOR EACH ROW
+BEGIN
+    SELECT RAISE(ABORT, 'output locations belong to folders')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM expression_node WHERE id = NEW.node_id AND kind = 'folder'
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_output_folder_only_update
+BEFORE UPDATE ON output_location
+FOR EACH ROW
+BEGIN
+    SELECT RAISE(ABORT, 'output locations belong to folders')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM expression_node WHERE id = NEW.node_id AND kind = 'folder'
+    );
+END;
+
+-- Source grants must name a source branch.
 CREATE TRIGGER IF NOT EXISTS trg_permission_scope_insert
 BEFORE INSERT ON permission
 FOR EACH ROW WHEN NEW.source_branch_id IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'source permissions must name a source branch')
-    WHERE NOT EXISTS (
-        SELECT 1 FROM directory_branch
-        WHERE id = NEW.source_branch_id AND role = 'source'
-    );
+    WHERE NOT EXISTS (SELECT 1 FROM source_branch WHERE id = NEW.source_branch_id);
 END;
