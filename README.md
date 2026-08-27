@@ -2,7 +2,9 @@
 
 > **⚠️ Built with Claude Code, and extremely experimental.**
 > The majority of this codebase was written with the help of
-> [Claude Code](https://claude.com/claude-code). It has not had a security
+> [Claude Code](https://claude.com/claude-code). Initially as a way of 
+> evaluating claude but it has turned out to be useful enough to publish.
+> It has not had a security
 > audit and has not been run in production anywhere. Treat it as a working
 > prototype: read the code before you trust it, and don't point it at a
 > production directory without your own review.
