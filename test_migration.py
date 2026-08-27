@@ -18,7 +18,7 @@ import config  # noqa: E402
 import db  # noqa: E402
 import store  # noqa: E402
 
-ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
+ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 
 OLD_SCHEMA = """
 CREATE TABLE ldap_server (
@@ -103,7 +103,7 @@ def build_old_database(path, two_output_branches=False):
 
 class TestMigration(unittest.TestCase):
     def setUp(self):
-        config.reload({"SETBUILDER_ADMIN_GROUP": ADMIN_GROUP})
+        config.reload({"GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP})
         self.dir = tempfile.mkdtemp()
         self.path = os.path.join(self.dir, "old.db")
 

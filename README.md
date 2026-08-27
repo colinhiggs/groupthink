@@ -1,4 +1,4 @@
-# Set Builder
+# Groupthink
 
 > **⚠️ Built with Claude Code, and extremely experimental.**
 > The majority of this codebase was written with the help of
@@ -9,7 +9,7 @@
 
 ## What it does
 
-Set Builder lets you define an LDAP group's membership as a **formula**
+Groupthink lets you define an LDAP group's membership as a **formula**
 instead of a hand-maintained list — combining other groups, and other saved
 expressions, with set operations (union, intersect, minus). An expression
 can be built and previewed live against the real directory, then saved.
@@ -26,7 +26,7 @@ trying it out.
 ## Documentation
 
 - **[Admin Guide](docs/admin-guide.md)** — installing, configuring, and
-  running Set Builder: directory servers and branches, identity resolution,
+  running Groupthink: directory servers and branches, identity resolution,
   permissions, and publishing/scheduling.
 - **[User Guide](docs/user-guide.md)** — building, saving, and managing set
   expressions day to day.

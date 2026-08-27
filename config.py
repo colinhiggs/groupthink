@@ -2,18 +2,18 @@
 Application configuration.
 
 Every setting can come from an environment variable or from a JSON config file
-named by SETBUILDER_CONFIG. The environment wins, so a deployment can override
+named by GROUPTHINK_CONFIG. The environment wins, so a deployment can override
 one key of a shared config file without having to copy the whole thing.
 
-    SETBUILDER_CONFIG              path to a JSON config file (optional)
-    SETBUILDER_ADMIN_GROUP         name/DN of the group that may do everything
-    SETBUILDER_DB                  path to the SQLite database
-    SETBUILDER_IDENTITY_RESOLVERS  how a provider identity becomes a DN (JSON)
+    GROUPTHINK_CONFIG              path to a JSON config file (optional)
+    GROUPTHINK_ADMIN_GROUP         name/DN of the group that may do everything
+    GROUPTHINK_DB                  path to the SQLite database
+    GROUPTHINK_IDENTITY_RESOLVERS  how a provider identity becomes a DN (JSON)
 
 The config file uses the same names without the prefix, lowercased:
 
-    {"admin_group": "cn=set-builder-admins,ou=groups,dc=example,dc=com",
-     "database": "/var/lib/setbuilder/setbuilder.db",
+    {"admin_group": "cn=groupthink-admins,ou=groups,dc=example,dc=com",
+     "database": "/var/lib/groupthink/groupthink.db",
      "identity_resolvers": [{"strategy": "email"}]}
 
 The admin group is deliberately *not* stored in the database. It is the one
@@ -33,15 +33,15 @@ import re
 import secrets
 from dataclasses import dataclass
 
-ENV_CONFIG_FILE = "SETBUILDER_CONFIG"
-ENV_ADMIN_GROUP = "SETBUILDER_ADMIN_GROUP"
-ENV_DATABASE = "SETBUILDER_DB"
-ENV_SECRET_KEY = "SETBUILDER_SECRET_KEY"
-ENV_MOCK_LOGIN = "SETBUILDER_MOCK_LOGIN"
-ENV_IDENTITY_RESOLVERS = "SETBUILDER_IDENTITY_RESOLVERS"
+ENV_CONFIG_FILE = "GROUPTHINK_CONFIG"
+ENV_ADMIN_GROUP = "GROUPTHINK_ADMIN_GROUP"
+ENV_DATABASE = "GROUPTHINK_DB"
+ENV_SECRET_KEY = "GROUPTHINK_SECRET_KEY"
+ENV_MOCK_LOGIN = "GROUPTHINK_MOCK_LOGIN"
+ENV_IDENTITY_RESOLVERS = "GROUPTHINK_IDENTITY_RESOLVERS"
 
-DEFAULT_ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
-DEFAULT_DATABASE = "setbuilder.db"
+DEFAULT_ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
+DEFAULT_DATABASE = "groupthink.db"
 
 # OAuth2 / OpenID Connect providers.
 #
@@ -219,7 +219,7 @@ def _resolve_identity_resolvers(env, file_values):
     In the environment it is JSON, because a resolver has settings of its own
     and flattening those into more environment variables would make the common
     case — one line in a config file — the awkward one. A bare strategy name is
-    accepted for the simplest case, so SETBUILDER_IDENTITY_RESOLVERS=email works.
+    accepted for the simplest case, so GROUPTHINK_IDENTITY_RESOLVERS=email works.
     """
     raw = env.get(ENV_IDENTITY_RESOLVERS)
     if raw is None or raw == "":

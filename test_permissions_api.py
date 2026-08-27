@@ -13,7 +13,7 @@ os.environ.setdefault("LDAP_MOCK", "1")
 
 import config  # noqa: E402
 
-ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
+ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 ALICE = "uid=alice,ou=people,dc=example,dc=com"      # admin
 BOB = "uid=bob,ou=people,dc=example,dc=com"          # not
 GROUPS_BASE = "ou=groups,dc=example,dc=com"
@@ -26,10 +26,10 @@ GHOST = "cn=does-not-exist,ou=groups,dc=example,dc=com"
 def _fresh_app():
     tmp = tempfile.mkdtemp()
     config.reload({
-        "SETBUILDER_ADMIN_GROUP": ADMIN_GROUP,
-        "SETBUILDER_DB": os.path.join(tmp, "perms.db"),
-        "SETBUILDER_SECRET_KEY": "test-key",
-        "SETBUILDER_MOCK_LOGIN": "1",
+        "GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP,
+        "GROUPTHINK_DB": os.path.join(tmp, "perms.db"),
+        "GROUPTHINK_SECRET_KEY": "test-key",
+        "GROUPTHINK_MOCK_LOGIN": "1",
         "LDAP_MOCK": "1",
     })
     import importlib
@@ -216,7 +216,7 @@ class TestDirectoryGroupSearch(Base):
         names = {g["name"] for g in res.get_json()["groups"]}
         # Includes groups nested in OUs, and the admin group itself.
         self.assertIn("platform", names)
-        self.assertIn("set-builder-admins", names)
+        self.assertIn("groupthink-admins", names)
 
     def test_filters_by_query(self):
         res = self.client.get(f"/api/directory/groups?for_node={self.leaf}&q=fin")

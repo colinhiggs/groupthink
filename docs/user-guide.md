@@ -1,6 +1,6 @@
-# Set Builder — User Guide
+# Groupthink — User Guide
 
-Set Builder lets you combine LDAP groups — and other saved expressions —
+Groupthink lets you combine LDAP groups — and other saved expressions —
 using set operations (union, intersect, minus) to define a group's
 membership as a formula instead of a hand-maintained list. Once saved, an
 administrator can have the result published back into the directory as a
@@ -27,7 +27,7 @@ If you're setting up or administering the application itself, see the
 
 ## Signing in
 
-Set Builder signs you in through your organisation's Google or Microsoft
+Groupthink signs you in through your organisation's Google or Microsoft
 account (whichever your administrator has enabled) and matches that to your
 entry in the directory. If neither is available, a development-only mock
 sign-in may be offered instead.
@@ -194,7 +194,7 @@ editing is still caught.
 
 ## Publishing: from expression to a real group
 
-Saving an expression only stores it inside Set Builder. For its evaluated
+Saving an expression only stores it inside Groupthink. For its evaluated
 membership to become a real LDAP group somewhere, the folder it lives in
 (or one above it) needs to have been given an **output location** by an
 administrator — see the [Administrator Guide](admin-guide.md) if that's you.

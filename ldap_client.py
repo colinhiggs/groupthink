@@ -73,12 +73,12 @@ _MOCK_GROUPS = {
             "uid=harish,ou=people,dc=example,dc=com",
         },
     },
-    # The group named by SETBUILDER_ADMIN_GROUP by default. It lives in the mock
+    # The group named by GROUPTHINK_ADMIN_GROUP by default. It lives in the mock
     # directory like any other group so that signing in as one of its members is
     # what confers administrative rights — rather than the application handing
     # them out to whoever is running it.
-    "cn=set-builder-admins,ou=groups,dc=example,dc=com": {
-        "name": "set-builder-admins",
+    "cn=groupthink-admins,ou=groups,dc=example,dc=com": {
+        "name": "groupthink-admins",
         "members": {
             "uid=alice,ou=people,dc=example,dc=com",
         },

@@ -25,7 +25,7 @@ import ldap_client  # noqa: E402
 import publish_worker  # noqa: E402
 import store  # noqa: E402
 
-ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
+ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 GROUPS_BASE = "ou=groups,dc=example,dc=com"
 ENG = f"cn=engineering,{GROUPS_BASE}"
 
@@ -39,8 +39,8 @@ class Base(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         self.path = os.path.join(self.dir, "schedule.db")
         config.reload({
-            "SETBUILDER_ADMIN_GROUP": ADMIN_GROUP,
-            "SETBUILDER_DB": self.path,
+            "GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP,
+            "GROUPTHINK_DB": self.path,
             "LDAP_MOCK": "1",
         })
         db.bootstrap(self.path)
@@ -342,10 +342,10 @@ class TestThroughTheApi(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.mkdtemp()
         config.reload({
-            "SETBUILDER_ADMIN_GROUP": ADMIN_GROUP,
-            "SETBUILDER_DB": os.path.join(tmp, "schedule-api.db"),
-            "SETBUILDER_SECRET_KEY": "test-key",
-            "SETBUILDER_MOCK_LOGIN": "1",
+            "GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP,
+            "GROUPTHINK_DB": os.path.join(tmp, "schedule-api.db"),
+            "GROUPTHINK_SECRET_KEY": "test-key",
+            "GROUPTHINK_MOCK_LOGIN": "1",
             "LDAP_MOCK": "1",
         })
         import importlib

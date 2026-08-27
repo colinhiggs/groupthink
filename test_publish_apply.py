@@ -20,12 +20,12 @@ import ldap_client  # noqa: E402
 import publish  # noqa: E402
 import store  # noqa: E402
 
-ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
+ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 GROUPS_BASE = "ou=groups,dc=example,dc=com"
 ENG = f"cn=engineering,{GROUPS_BASE}"
 MANAGERS = f"cn=managers,{GROUPS_BASE}"
 ONCALL = f"cn=on-call,{GROUPS_BASE}"
-BASE = "ou=setbuilder,dc=example,dc=com"
+BASE = "ou=groupthink,dc=example,dc=com"
 ALICE = "uid=alice,ou=people,dc=example,dc=com"
 
 
@@ -39,7 +39,7 @@ def minus(*children):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        config.reload({"SETBUILDER_ADMIN_GROUP": ADMIN_GROUP})
+        config.reload({"GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP})
         ldap_client.mock_output_reset()
         self.dir = tempfile.mkdtemp()
         self.path = os.path.join(self.dir, "apply.db")
@@ -435,10 +435,10 @@ class TestThroughTheApi(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.mkdtemp()
         config.reload({
-            "SETBUILDER_ADMIN_GROUP": ADMIN_GROUP,
-            "SETBUILDER_DB": os.path.join(tmp, "apply-api.db"),
-            "SETBUILDER_SECRET_KEY": "test-key",
-            "SETBUILDER_MOCK_LOGIN": "1",
+            "GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP,
+            "GROUPTHINK_DB": os.path.join(tmp, "apply-api.db"),
+            "GROUPTHINK_SECRET_KEY": "test-key",
+            "GROUPTHINK_MOCK_LOGIN": "1",
             "LDAP_MOCK": "1",
         })
         ldap_client.mock_output_reset()

@@ -41,7 +41,7 @@ picking one silently is how somebody ends up with someone else's permissions.
 Configuring resolvers
 ---------------------
 
-`identity_resolvers` in the config file, or SETBUILDER_IDENTITY_RESOLVERS in the
+`identity_resolvers` in the config file, or GROUPTHINK_IDENTITY_RESOLVERS in the
 environment as JSON. The default is a single "email" resolver, which is what
 this application did before there was anything to configure.
 
@@ -49,8 +49,8 @@ this application did before there was anything to configure.
        {"strategy": "email"},
        {"strategy": "attribute", "claim": "oid", "attribute": "employeeNumber"},
        {"strategy": "template", "dn": "uid={email_local},ou=people,dc=example,dc=com"},
-       {"strategy": "python",  "handler": "mycompany.setbuilder:resolve"},
-       {"strategy": "command", "command": ["/usr/local/bin/setbuilder-resolve"]}
+       {"strategy": "python",  "handler": "mycompany.groupthink:resolve"},
+       {"strategy": "command", "command": ["/usr/local/bin/groupthink-resolve"]}
     ]}
 
   email      Match the verified email against `attributes`, which defaults to

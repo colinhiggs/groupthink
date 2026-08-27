@@ -13,7 +13,7 @@ os.environ.setdefault("LDAP_MOCK", "1")
 
 import config  # noqa: E402
 
-ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
+ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 ALICE = "uid=alice,ou=people,dc=example,dc=com"      # admin
 BOB = "uid=bob,ou=people,dc=example,dc=com"          # not
 GROUPS_BASE = "ou=groups,dc=example,dc=com"
@@ -24,10 +24,10 @@ ENG = f"cn=engineering,{GROUPS_BASE}"
 def _fresh_app():
     tmp = tempfile.mkdtemp()
     config.reload({
-        "SETBUILDER_ADMIN_GROUP": ADMIN_GROUP,
-        "SETBUILDER_DB": os.path.join(tmp, "admin.db"),
-        "SETBUILDER_SECRET_KEY": "test-key",
-        "SETBUILDER_MOCK_LOGIN": "1",
+        "GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP,
+        "GROUPTHINK_DB": os.path.join(tmp, "admin.db"),
+        "GROUPTHINK_SECRET_KEY": "test-key",
+        "GROUPTHINK_MOCK_LOGIN": "1",
         "LDAP_MOCK": "1",
     })
     import importlib
@@ -87,7 +87,7 @@ class TestAccessControl(Base):
         self.as_bob()
         res = self.client.get("/admin")
         self.assertEqual(res.status_code, 403)
-        self.assertIn("set-builder-admins", res.get_data(as_text=True))
+        self.assertIn("groupthink-admins", res.get_data(as_text=True))
 
     def test_every_admin_route_refuses_a_non_admin(self):
         self.as_bob()
@@ -379,14 +379,14 @@ class TestNestedDelegation(Base):
         self.expression("two", parent=self.team)
 
     def test_nesting_is_allowed(self):
-        self.assertEqual(self.add_location(self.area, "ou=setbuilder,dc=example,dc=com",
+        self.assertEqual(self.add_location(self.area, "ou=groupthink,dc=example,dc=com",
                                            "Root").status_code, 201)
-        self.assertEqual(self.add_location(self.team, "ou=teams,ou=setbuilder,dc=example,dc=com",
+        self.assertEqual(self.add_location(self.team, "ou=teams,ou=groupthink,dc=example,dc=com",
                                            "Teams").status_code, 201)
 
     def test_the_parent_reports_what_is_delegated_beneath_it(self):
-        self.add_location(self.area, "ou=setbuilder,dc=example,dc=com", "Root")
-        self.add_location(self.team, "ou=teams,ou=setbuilder,dc=example,dc=com", "Teams")
+        self.add_location(self.area, "ou=groupthink,dc=example,dc=com", "Root")
+        self.add_location(self.team, "ou=teams,ou=groupthink,dc=example,dc=com", "Teams")
         plan = {p["path"][-1]: p for p in self.overview()["publications"]}
         root = plan["area"]["locations"][0]
         self.assertEqual([c["label"] for c in root["delegated_children"]], ["Teams"])
@@ -405,8 +405,8 @@ class TestNestedDelegation(Base):
 
     def test_nesting_across_servers_is_not_nesting(self):
         other = self.add_server(name="other", uri="ldaps://other.example.com").get_json()["id"]
-        self.add_location(self.area, "ou=setbuilder,dc=example,dc=com", "Root")
-        self.add_location(self.team, "ou=teams,ou=setbuilder,dc=example,dc=com", "Elsewhere",
+        self.add_location(self.area, "ou=groupthink,dc=example,dc=com", "Root")
+        self.add_location(self.team, "ou=teams,ou=groupthink,dc=example,dc=com", "Elsewhere",
                           server_id=other)
         plan = {p["path"][-1]: p for p in self.overview()["publications"]}
         # Same DN shape, different directory — nothing is delegated.
@@ -420,7 +420,7 @@ class TestPublicationPlanDirectly(unittest.TestCase):
         import db
         import store
         self.store, self.db = store, db
-        config.reload({"SETBUILDER_ADMIN_GROUP": ADMIN_GROUP})
+        config.reload({"GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP})
         self.conn = db.init_db(db.connect(":memory:"))
         self.addCleanup(self.conn.close)
         self.admin = store.Principal.create("uid=root", [ADMIN_GROUP])

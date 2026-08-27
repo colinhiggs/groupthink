@@ -15,7 +15,7 @@ import db
 import set_expr
 import store
 
-ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
+ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 SRC_BASE = "ou=groups,dc=example,dc=com"
 ENG_DN = "cn=engineering,ou=eng,ou=groups,dc=example,dc=com"
 ENG_GROUP = "cn=engineering,ou=groups,dc=example,dc=com"
@@ -36,7 +36,7 @@ def expr_ref(node_id, name="ref"):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        config.reload({"SETBUILDER_ADMIN_GROUP": ADMIN_GROUP})
+        config.reload({"GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP})
         self.conn = db.init_db(db.connect(":memory:"))
         self.addCleanup(self.conn.close)
 
@@ -473,7 +473,7 @@ class TestConcurrentCycles(unittest.TestCase):
     """
 
     def setUp(self):
-        config.reload({"SETBUILDER_ADMIN_GROUP": ADMIN_GROUP})
+        config.reload({"GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP})
         self.dir = tempfile.mkdtemp()
         self.path = os.path.join(self.dir, "race.db")
         db.bootstrap(self.path)

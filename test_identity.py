@@ -29,7 +29,7 @@ import identity  # noqa: E402
 import ldap_client  # noqa: E402
 import store  # noqa: E402
 
-ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
+ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 PEOPLE = "ou=people,dc=example,dc=com"
 GROUPS = "ou=groups,dc=example,dc=com"
 ALICE = f"uid=alice,{PEOPLE}"
@@ -58,14 +58,14 @@ class Base(unittest.TestCase):
 
     def configure(self, **extra):
         config.reload({
-            "SETBUILDER_ADMIN_GROUP": ADMIN_GROUP,
-            "SETBUILDER_DB": self.path,
+            "GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP,
+            "GROUPTHINK_DB": self.path,
             "LDAP_MOCK": "1",
             **extra,
         })
 
     def resolvers(self, specs):
-        self.configure(SETBUILDER_IDENTITY_RESOLVERS=json.dumps(specs))
+        self.configure(GROUPTHINK_IDENTITY_RESOLVERS=json.dumps(specs))
 
     def conn(self):
         if getattr(self, "_conn", None) is None:
@@ -236,7 +236,7 @@ class TestBuiltInResolvers(Base):
 
 class TestResolverConfiguration(Base):
     def test_an_unknown_strategy_is_refused_before_anyone_signs_in(self):
-        self.configure(SETBUILDER_IDENTITY_RESOLVERS="wishful")
+        self.configure(GROUPTHINK_IDENTITY_RESOLVERS="wishful")
         with self.assertRaises(config.ConfigError):
             identity.configured_resolvers()
 
@@ -247,12 +247,12 @@ class TestResolverConfiguration(Base):
         self.assertIn("attribute", str(cm.exception))
 
     def test_a_bare_strategy_name_is_accepted_for_the_simple_case(self):
-        self.configure(SETBUILDER_IDENTITY_RESOLVERS="email")
+        self.configure(GROUPTHINK_IDENTITY_RESOLVERS="email")
         self.assertEqual([s["strategy"] for s in identity.configured_resolvers()], ["email"])
 
     def test_malformed_json_is_reported_as_such(self):
         with self.assertRaises(config.ConfigError):
-            self.configure(SETBUILDER_IDENTITY_RESOLVERS="[{oops}")
+            self.configure(GROUPTHINK_IDENTITY_RESOLVERS="[{oops}")
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +288,7 @@ class FakeHandlers:
 
     @staticmethod
     def escape(payload):
-        return {"dn": "cn=set-builder-admins," + GROUPS}
+        return {"dn": "cn=groupthink-admins," + GROUPS}
 
     @staticmethod
     def explode(payload):

@@ -6,16 +6,16 @@ on the host. It asks the database which output locations are due and publishes
 those; if none are, it does nothing and exits.
 
     Linux (cron):
-        */5 * * * *  /srv/setbuilder/.venv/bin/python -m publish_worker
+        */5 * * * *  /srv/groupthink/.venv/bin/python -m publish_worker
 
     Linux (systemd timer):
-        ExecStart=/srv/setbuilder/.venv/bin/python -m publish_worker
+        ExecStart=/srv/groupthink/.venv/bin/python -m publish_worker
         OnCalendar=*:0/5
 
     Windows (Task Scheduler):
-        Program:   C:\\setbuilder\\.venv\\Scripts\\python.exe
+        Program:   C:\\groupthink\\.venv\\Scripts\\python.exe
         Arguments: -m publish_worker
-        Start in:  C:\\setbuilder
+        Start in:  C:\\groupthink
 
 Deliberately not a daemon. Supervision, restart-after-crash and logging are
 things the host's scheduler already does well, and a tick loop of our own would

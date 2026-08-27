@@ -1,6 +1,6 @@
-# Set Builder — Administrator Guide
+# Groupthink — Administrator Guide
 
-Set Builder lets people compose LDAP groups using set operations (union,
+Groupthink lets people compose LDAP groups using set operations (union,
 intersect, minus) over groups and over other saved expressions, then
 publishes the evaluated result back into a directory as real groups. This
 guide covers installing, configuring, and running the application. For how
@@ -50,7 +50,7 @@ python app.py
 ```
 
 This starts on port 5050 (override with `PORT`). On first run it creates
-`setbuilder.db` in the working directory and seeds it with a mock LDAP
+`groupthink.db` in the working directory and seeds it with a mock LDAP
 server, a source branch (`ou=groups,dc=example,dc=com`), and an identity
 branch (`ou=people,dc=example,dc=com`) so there's something to build
 expressions from immediately.
@@ -59,9 +59,9 @@ Because no OAuth provider is configured, the sign-in page offers **mock
 login**: pick any of the ten seeded people and sign in as them, no
 credentials required. This bypass is automatic in mock mode and is refused
 outright against a real directory unless you explicitly turn it on (see
-`SETBUILDER_MOCK_LOGIN` below) — never do that in production.
+`GROUPTHINK_MOCK_LOGIN` below) — never do that in production.
 
-The seeded admin group is `cn=set-builder-admins,ou=groups,dc=example,dc=com`;
+The seeded admin group is `cn=groupthink-admins,ou=groups,dc=example,dc=com`;
 Alice, Dev Patel, and a few others are members of it in the mock data, so
 sign in as one of them to see the admin page at `/admin`.
 
@@ -77,7 +77,7 @@ detail further down:
 2. **Configure at least one OAuth2 provider**, or run with mock login
    deliberately enabled for a closed pilot.
 3. **Set a persistent secret key.** The application refuses to start with an
-   OAuth provider configured and no `SETBUILDER_SECRET_KEY` — a random key
+   OAuth provider configured and no `GROUPTHINK_SECRET_KEY` — a random key
    would invalidate every session on restart and can't be shared across
    multiple worker processes, and sessions are the entire authentication
    boundary.
@@ -86,9 +86,9 @@ Minimal example for a production-like run:
 
 ```bash
 export LDAP_MOCK=0
-export SETBUILDER_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
-export SETBUILDER_DB=/var/lib/setbuilder/setbuilder.db
-export SETBUILDER_ADMIN_GROUP="cn=set-builder-admins,ou=groups,dc=example,dc=com"
+export GROUPTHINK_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export GROUPTHINK_DB=/var/lib/groupthink/groupthink.db
+export GROUPTHINK_ADMIN_GROUP="cn=groupthink-admins,ou=groups,dc=example,dc=com"
 export GOOGLE_CLIENT_ID=...
 export GOOGLE_CLIENT_SECRET=...
 export LDAP1_BIND_PASSWORD=...   # named by the server you register on the admin page
@@ -99,35 +99,35 @@ python app.py
 Run it under a real WSGI server (gunicorn, waitress, etc.) for anything
 beyond a quick trial; `app.run()` in `app.py` is Flask's development server.
 
-`SETBUILDER_SECURE_COOKIES` controls the session cookie's `Secure` flag —
+`GROUPTHINK_SECURE_COOKIES` controls the session cookie's `Secure` flag —
 it defaults on unless explicitly set to `0`, so serve over HTTPS or set it
 to `0` for a plain-HTTP internal trial only.
 
 ## Configuration reference
 
 Every setting can come from an environment variable, or from a JSON file
-named by `SETBUILDER_CONFIG`. **The environment always wins**, so a
+named by `GROUPTHINK_CONFIG`. **The environment always wins**, so a
 deployment can override one key of a shared config file without copying the
 whole thing. The config file uses the same names, lowercased, without the
 prefix:
 
 ```json
 {
-  "admin_group": "cn=set-builder-admins,ou=groups,dc=example,dc=com",
-  "database": "/var/lib/setbuilder/setbuilder.db",
+  "admin_group": "cn=groupthink-admins,ou=groups,dc=example,dc=com",
+  "database": "/var/lib/groupthink/groupthink.db",
   "identity_resolvers": [{"strategy": "email"}]
 }
 ```
 
 | Environment variable | Config file key | Default | Purpose |
 |---|---|---|---|
-| `SETBUILDER_CONFIG` | — | none | Path to a JSON config file (optional) |
-| `SETBUILDER_ADMIN_GROUP` | `admin_group` | `cn=set-builder-admins,ou=groups,dc=example,dc=com` | The one group with blanket authority. See [Permissions](#permissions-and-the-admin-group). |
-| `SETBUILDER_DB` | `database` | `setbuilder.db` | Path to the application's own SQLite database |
-| `SETBUILDER_SECRET_KEY` | `secret_key` | none (random if unset) | Flask session signing key. **Required** once any OAuth provider is configured. |
-| `SETBUILDER_MOCK_LOGIN` | `mock_login` | on if `LDAP_MOCK=1`, off otherwise | Whether the dev-only mock sign-in is offered |
-| `SETBUILDER_IDENTITY_RESOLVERS` | `identity_resolvers` | `[{"strategy": "email"}]` | How a signed-in provider identity is matched to a directory entry. See [Identity](#identity-how-sign-in-becomes-a-directory-dn). |
-| `SETBUILDER_SECURE_COOKIES` | — | on | Set to `0` to allow the session cookie over plain HTTP (development only) |
+| `GROUPTHINK_CONFIG` | — | none | Path to a JSON config file (optional) |
+| `GROUPTHINK_ADMIN_GROUP` | `admin_group` | `cn=groupthink-admins,ou=groups,dc=example,dc=com` | The one group with blanket authority. See [Permissions](#permissions-and-the-admin-group). |
+| `GROUPTHINK_DB` | `database` | `groupthink.db` | Path to the application's own SQLite database |
+| `GROUPTHINK_SECRET_KEY` | `secret_key` | none (random if unset) | Flask session signing key. **Required** once any OAuth provider is configured. |
+| `GROUPTHINK_MOCK_LOGIN` | `mock_login` | on if `LDAP_MOCK=1`, off otherwise | Whether the dev-only mock sign-in is offered |
+| `GROUPTHINK_IDENTITY_RESOLVERS` | `identity_resolvers` | `[{"strategy": "email"}]` | How a signed-in provider identity is matched to a directory entry. See [Identity](#identity-how-sign-in-becomes-a-directory-dn). |
+| `GROUPTHINK_SECURE_COOKIES` | — | on | Set to `0` to allow the session cookie over plain HTTP (development only) |
 
 The admin group and the identity resolvers are deliberately **not** stored
 in the database, even though an administrator can do almost everything else
@@ -240,7 +240,7 @@ return).
 
 ### How to match: resolvers
 
-`identity_resolvers` (config file) / `SETBUILDER_IDENTITY_RESOLVERS`
+`identity_resolvers` (config file) / `GROUPTHINK_IDENTITY_RESOLVERS`
 (environment, as JSON) is an **ordered list** of resolvers; the first one
 that finds a match wins. Validated at startup, so a typo is a refusal to
 start rather than a mystery for the first person who tries to sign in.
@@ -319,7 +319,7 @@ registered.
 
 ## Permissions and the admin group
 
-The admin group (`SETBUILDER_ADMIN_GROUP`) can do everything: read any
+The admin group (`GROUPTHINK_ADMIN_GROUP`) can do everything: read any
 source branch, read and write anywhere in the published set tree, and
 administer servers, branches, and output locations. It's deliberately kept
 out of the database for the reasons above.
@@ -390,15 +390,15 @@ scheduler that reports failures reports these. Example cron line (fire it
 every 5 minutes; only locations actually due get published):
 
 ```
-*/5 * * * *  /srv/setbuilder/.venv/bin/python -m publish_worker
+*/5 * * * *  /srv/groupthink/.venv/bin/python -m publish_worker
 ```
 
 Or a Windows Task Scheduler action:
 
 ```
-Program:   C:\setbuilder\.venv\Scripts\python.exe
+Program:   C:\groupthink\.venv\Scripts\python.exe
 Arguments: -m publish_worker
-Start in:  C:\setbuilder
+Start in:  C:\groupthink
 ```
 
 **How often each location publishes is set on the admin page**, per
@@ -445,7 +445,7 @@ Reachable at `/admin` by any member of the admin group. Sections:
 
 ## Backup, migration, and upgrades
 
-The application's database (`SETBUILDER_DB`) holds every saved expression,
+The application's database (`GROUPTHINK_DB`) holds every saved expression,
 permission, server/branch/location registration, and publish run history —
 back it up like you would any other production database. It does **not**
 hold LDAP data, credentials, or the admin group name.
@@ -456,7 +456,7 @@ an in-place upgrade across normal releases.
 
 ## Troubleshooting
 
-**"SETBUILDER_SECRET_KEY must be set when an OAuth provider is configured"**
+**"GROUPTHINK_SECRET_KEY must be set when an OAuth provider is configured"**
 — generate one and set it; see [Running for real](#running-for-real). This
 refusal exists so sessions survive a restart and work across multiple
 worker processes.

@@ -17,7 +17,7 @@ os.environ.setdefault("LDAP_MOCK", "1")
 
 import config  # noqa: E402
 
-ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
+ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 ALICE = "uid=alice,ou=people,dc=example,dc=com"      # in the admin group
 BOB = "uid=bob,ou=people,dc=example,dc=com"          # not
 
@@ -26,10 +26,10 @@ def _fresh_app():
     """An app instance with its own database, imported after config is set."""
     tmp = tempfile.mkdtemp()
     config.reload({
-        "SETBUILDER_ADMIN_GROUP": ADMIN_GROUP,
-        "SETBUILDER_DB": os.path.join(tmp, "auth.db"),
-        "SETBUILDER_SECRET_KEY": "test-key-not-a-secret",
-        "SETBUILDER_MOCK_LOGIN": "1",
+        "GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP,
+        "GROUPTHINK_DB": os.path.join(tmp, "auth.db"),
+        "GROUPTHINK_SECRET_KEY": "test-key-not-a-secret",
+        "GROUPTHINK_MOCK_LOGIN": "1",
         "LDAP_MOCK": "1",
     })
     import importlib
@@ -144,10 +144,10 @@ class TestMockLogin(Base):
 
     def test_mock_login_can_be_disabled(self):
         self.app_module.config.reload({
-            "SETBUILDER_ADMIN_GROUP": ADMIN_GROUP,
-            "SETBUILDER_DB": self.app_module.config.current().database,
-            "SETBUILDER_SECRET_KEY": "k",
-            "SETBUILDER_MOCK_LOGIN": "0",
+            "GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP,
+            "GROUPTHINK_DB": self.app_module.config.current().database,
+            "GROUPTHINK_SECRET_KEY": "k",
+            "GROUPTHINK_MOCK_LOGIN": "0",
             "LDAP_MOCK": "1",
         })
         res = self.client.post("/auth/mock/login", data={"user_dn": ALICE})
@@ -250,7 +250,7 @@ class TestConfig(unittest.TestCase):
 
     def test_secret_key_marked_ephemeral_when_unset(self):
         self.assertTrue(config.load({}).secret_key_is_ephemeral)
-        self.assertFalse(config.load({"SETBUILDER_SECRET_KEY": "k"}).secret_key_is_ephemeral)
+        self.assertFalse(config.load({"GROUPTHINK_SECRET_KEY": "k"}).secret_key_is_ephemeral)
 
     def test_client_secrets_are_not_read_from_the_config_file(self):
         with tempfile.TemporaryDirectory() as d:

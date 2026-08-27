@@ -16,7 +16,7 @@ import config  # noqa: E402
 import db  # noqa: E402
 import store  # noqa: E402
 
-ADMIN_GROUP = "cn=set-builder-admins,ou=groups,dc=example,dc=com"
+ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 GROUPS_BASE = "ou=groups,dc=example,dc=com"
 ENG = f"cn=engineering,{GROUPS_BASE}"
 
@@ -26,7 +26,7 @@ class Base(unittest.TestCase):
     and an in-memory one gives each connection its own private copy."""
 
     def setUp(self):
-        config.reload({"SETBUILDER_ADMIN_GROUP": ADMIN_GROUP})
+        config.reload({"GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP})
         self.dir = tempfile.mkdtemp()
         self.path = os.path.join(self.dir, "leases.db")
         db.bootstrap(self.path)
@@ -268,10 +268,10 @@ class TestThroughTheApi(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.mkdtemp()
         config.reload({
-            "SETBUILDER_ADMIN_GROUP": ADMIN_GROUP,
-            "SETBUILDER_DB": os.path.join(tmp, "lease-api.db"),
-            "SETBUILDER_SECRET_KEY": "test-key",
-            "SETBUILDER_MOCK_LOGIN": "1",
+            "GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP,
+            "GROUPTHINK_DB": os.path.join(tmp, "lease-api.db"),
+            "GROUPTHINK_SECRET_KEY": "test-key",
+            "GROUPTHINK_MOCK_LOGIN": "1",
             "LDAP_MOCK": "1",
         })
         import importlib

@@ -28,9 +28,9 @@ app.secret_key = _cfg.secret_key
 # Secure cookies are TLS-only. Getting this wrong fails silently in both
 # directions — on in plain http and the session cookie never comes back, off
 # behind TLS and it can travel in clear — so it follows whether this is a
-# development run, and SETBUILDER_SECURE_COOKIES overrides when that guess is
+# development run, and GROUPTHINK_SECURE_COOKIES overrides when that guess is
 # wrong (a dev run behind a TLS proxy, say).
-_secure_override = os.environ.get("SETBUILDER_SECURE_COOKIES")
+_secure_override = os.environ.get("GROUPTHINK_SECURE_COOKIES")
 _secure_cookies = (not _cfg.mock_login if _secure_override is None
                    else _secure_override.lower() not in ("0", "false", "no"))
 

@@ -252,7 +252,7 @@ function initDepthControl() {
 // With the box empty the panel shows recently used leaves and then the browse
 // tree, which is what serves the case where you do not yet know the name.
 
-const RECENTS_KEY = "setbuilder.recentLeaves";
+const RECENTS_KEY = "groupthink.recentLeaves";
 const RECENTS_MAX = 8;
 const SEARCH_DEBOUNCE_MS = 180;
 
