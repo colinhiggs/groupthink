@@ -958,6 +958,15 @@ h3 { font-size: 12px; margin: 0 0 4px; color: var(--text); }
   border: 1px solid color-mix(in srgb, var(--minus) 35%, var(--border));
 }
 
+/* Publishing run status */
+.run-status { border-bottom: none; padding-top: 2px; }
+.run-status .admin-detail { flex: 1 1 auto; }
+.tag-running {
+  color: var(--union);
+  border-color: color-mix(in srgb, var(--union) 45%, var(--border));
+  background: color-mix(in srgb, var(--union) 12%, transparent);
+}
+
 /* Dry run report */
 .admin-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .preview-result { margin-bottom: 16px; }

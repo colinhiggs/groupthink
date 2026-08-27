@@ -212,6 +212,15 @@ def preview_location(conn, location, plan_entry, evaluator, ldap=ldap_client):
         "error": None,
     }
 
+    # A preview takes no lease — it only reads — but a run in progress means
+    # the target is being changed underneath it, so the report would be a
+    # snapshot of something already out of date.
+    running = store.active_run(conn, location["id"])
+    if running is not None:
+        report["warnings"].append(
+            f"A run started at {running['started_at']} by {running['worker_id']} is still "
+            "in progress, so the target is changing as this is read.")
+
     try:
         server = store.get_server(conn, location["server_id"])
         report["server_name"] = server["name"]

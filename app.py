@@ -262,6 +262,20 @@ def _location_json(conn, loc, server_names):
             {"id": c["id"], "label": c["label"], "base_dn": c["base_dn"]}
             for c in store.locations_within(conn, loc["id"])
         ],
+        "active_run": _run_json(store.active_run(conn, loc["id"])),
+        "last_run": _run_json(store.last_run(conn, loc["id"])),
+    }
+
+
+def _run_json(row):
+    if row is None:
+        return None
+    return {
+        "id": row["id"], "state": row["state"], "worker_id": row["worker_id"],
+        "started_at": row["started_at"], "finished_at": row["finished_at"],
+        "heartbeat_at": row["heartbeat_at"], "lease_expires_at": row["lease_expires_at"],
+        "created": row["created"], "updated": row["updated"], "deleted": row["deleted"],
+        "error": row["error"],
     }
 
 
@@ -423,6 +437,31 @@ def api_admin_publish_preview():
     conn = get_conn()
     location_id = request.args.get("location_id", type=int)
     return jsonify(publish.preview(conn, location_id=location_id))
+
+
+@app.get("/api/admin/output-locations/<int:location_id>/runs")
+def api_admin_run_history(location_id):
+    """Recent publishing attempts against one location."""
+    _require_admin_request()
+    conn = get_conn()
+    store.get_output_location(conn, location_id)
+    return jsonify({"runs": [_run_json(r) for r in store.run_history(conn, location_id)]})
+
+
+@app.delete("/api/admin/output-locations/<int:location_id>/lease")
+def api_admin_break_lease(location_id):
+    """
+    Release a location held by a run that is not going to finish.
+
+    A last resort: leases expire on their own, so this is for a worker that is
+    wedged rather than dead, and breaking it while that worker is still alive
+    would allow two writers at once.
+    """
+    principal = _require_admin_request()
+    conn = get_conn()
+    broken = store.break_lease(conn, principal, location_id)
+    conn.commit()
+    return jsonify({"broken": broken})
 
 
 @app.post("/api/admin/output-locations")

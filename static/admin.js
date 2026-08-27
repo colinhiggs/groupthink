@@ -288,6 +288,7 @@ function renderOutputs() {
       rm.addEventListener("click", () => deleteOutputLocation(loc));
       lr.appendChild(rm);
       locs.appendChild(lr);
+      locs.appendChild(runStatusRow(loc));
     });
     block.appendChild(locs);
     list.appendChild(block);
@@ -312,6 +313,60 @@ function renderUnpublished() {
     `${items.length === 1 ? "it is" : "they are"} defined here but written nowhere.</p>` +
     items.map(i => `<div class="admin-grant-row"><span>${esc(i.path[i.path.length - 1])}</span>` +
                    `<span class="admin-detail">${esc(i.path.join(" / "))}</span></div>`).join("");
+}
+
+// --- publishing runs --------------------------------------------------------
+//
+// A location is held by at most one worker at a time. The lease expires on its
+// own if that worker dies, so breaking one by hand is offered only while a run
+// is genuinely live — and warned about, since breaking a lease a live worker
+// still holds would put two writers on the same subtree.
+
+function runStatusRow(loc) {
+  const row = el("div", "admin-grant-row run-status");
+  const active = loc.active_run;
+  const last = loc.last_run;
+
+  if (active) {
+    row.appendChild(el("span", "admin-tag tag-running", "run in progress"));
+    row.appendChild(el("span", "admin-detail",
+      `${esc(active.worker_id)} since ${esc(active.started_at)} · lease until ${esc(active.lease_expires_at)}`));
+    const brk = el("button", "admin-danger", "break lease");
+    brk.title = "Only for a worker that is wedged rather than dead — a lease " +
+                "expires on its own.";
+    brk.addEventListener("click", () => breakLease(loc));
+    row.appendChild(brk);
+    return row;
+  }
+
+  if (!last) {
+    row.appendChild(el("span", "admin-detail", "never published"));
+    return row;
+  }
+
+  const tone = last.state === "succeeded" ? "tag-ok"
+             : last.state === "failed" ? "tag-warn" : "";
+  row.appendChild(el("span", `admin-tag ${tone}`, esc(last.state)));
+  const counts = `+${last.created} ~${last.updated} −${last.deleted}`;
+  row.appendChild(el("span", "admin-detail",
+    `${esc(last.finished_at || last.started_at)} · ${counts}` +
+    (last.error ? ` · ${esc(last.error)}` : "")));
+  return row;
+}
+
+async function breakLease(loc) {
+  if (!confirm(
+      `Break the lease on “${loc.label}”?\n\n` +
+      "A lease expires by itself if the worker died. Break it only if a worker " +
+      "is stuck: if it is still alive, two writers would then be changing the " +
+      "same subtree at once.")) return;
+  try {
+    const res = await api("DELETE", `/api/admin/output-locations/${loc.id}/lease`);
+    status(res.broken ? `Released “${loc.label}”.` : "Nothing was holding it.", "ok");
+    loadOverview();
+  } catch (err) {
+    status(err.message, "error");
+  }
 }
 
 // --- dry run ----------------------------------------------------------------

@@ -157,6 +157,58 @@ CREATE INDEX IF NOT EXISTS idx_output_server ON output_location(server_id);
 
 
 -- ---------------------------------------------------------------------------
+-- Publishing runs
+-- ---------------------------------------------------------------------------
+--
+-- One row per attempt to write a location, serving as both the history and the
+-- lock. Two workers writing one LDAP subtree at once would fight, so a worker
+-- takes the location before it starts.
+--
+-- A *lease* rather than a flag, because a worker can die. A flag set by a
+-- process that then crashes stays set forever and the location is stuck until
+-- somebody notices; a lease simply expires, and the next worker to come along
+-- reclaims it. That is also why a run carries a heartbeat: a long run extends
+-- its own lease, and a worker that has been reclaimed finds out when its
+-- renewal fails, which is its signal to stop rather than write on top of
+-- whoever took over.
+--
+-- The partial unique index is what actually enforces "one live run per
+-- location". It holds regardless of which process is asking, so the rule does
+-- not depend on every caller remembering to check first.
+
+CREATE TABLE IF NOT EXISTS publish_run (
+    id                INTEGER PRIMARY KEY,
+    location_id       INTEGER NOT NULL REFERENCES output_location(id) ON DELETE CASCADE,
+
+    -- Identifies the process holding the lease, so a renewal by anyone else is
+    -- refused and shows up in the history as the takeover it was.
+    worker_id         TEXT    NOT NULL,
+
+    state             TEXT    NOT NULL
+                              CHECK (state IN ('running', 'succeeded', 'failed', 'expired')),
+
+    started_at        TEXT    NOT NULL DEFAULT (datetime('now')),
+    heartbeat_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    lease_expires_at  TEXT    NOT NULL,
+    finished_at       TEXT,
+
+    -- What the run actually did, for the admin page and for spotting a run
+    -- that quietly changed far more than expected.
+    created           INTEGER NOT NULL DEFAULT 0,
+    updated           INTEGER NOT NULL DEFAULT 0,
+    deleted           INTEGER NOT NULL DEFAULT 0,
+
+    error             TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_run_live
+    ON publish_run(location_id) WHERE state = 'running';
+
+CREATE INDEX IF NOT EXISTS idx_publish_run_location
+    ON publish_run(location_id, started_at);
+
+
+-- ---------------------------------------------------------------------------
 -- Reference graph
 -- ---------------------------------------------------------------------------
 --

@@ -481,6 +481,146 @@ def source_branch_for_dn(conn, dn):
 
 
 # ---------------------------------------------------------------------------
+# Publishing leases
+# ---------------------------------------------------------------------------
+#
+# A worker takes the output location it is about to write, so that two workers
+# never write one LDAP subtree at once. The lease is per location rather than
+# global: a slow or unreachable target should not stop everything else.
+#
+# These functions take no principal. They are not user actions — the worker is
+# a system process, and the database connection is the trust boundary. The
+# administrative view of them, and breaking a stuck one, do go through a
+# principal.
+
+RUNNING = "running"
+SUCCEEDED = "succeeded"
+FAILED = "failed"
+EXPIRED = "expired"
+
+DEFAULT_LEASE_SECONDS = 300
+
+
+def default_worker_id():
+    """Something identifying this process, so the history reads sensibly."""
+    import os
+    import socket
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+def _reap_expired(conn, location_id=None):
+    """
+    Mark runs whose lease has run out.
+
+    Called before acquiring, so a worker that died does not leave its location
+    unusable until somebody notices.
+    """
+    clause = "AND location_id = ?" if location_id is not None else ""
+    args = (location_id,) if location_id is not None else ()
+    cur = conn.execute(
+        f"""UPDATE publish_run
+               SET state = ?, finished_at = datetime('now'),
+                   error = COALESCE(error, 'Lease expired; the worker stopped reporting.')
+             WHERE state = ? AND lease_expires_at <= datetime('now') {clause}""",
+        (EXPIRED, RUNNING, *args))
+    return cur.rowcount
+
+
+def acquire_lease(conn, location_id, worker_id=None, seconds=DEFAULT_LEASE_SECONDS):
+    """
+    Take an output location for writing, or return None if someone else holds it.
+
+    Reaping and acquiring happen in one write transaction, so two workers
+    racing cannot both conclude the location is free.
+    """
+    db.begin_immediate(conn)
+    get_output_location(conn, location_id)
+    _reap_expired(conn, location_id)
+
+    if _row(conn, "SELECT 1 FROM publish_run WHERE location_id = ? AND state = ?",
+            (location_id, RUNNING)) is not None:
+        return None
+
+    worker_id = worker_id or default_worker_id()
+    cur = _guard_integrity(lambda: conn.execute(
+        """INSERT INTO publish_run (location_id, worker_id, state, lease_expires_at)
+           VALUES (?, ?, ?, datetime('now', ? || ' seconds'))""",
+        (location_id, worker_id, RUNNING, f"+{int(seconds)}")))
+    return _row(conn, "SELECT * FROM publish_run WHERE id = ?", (cur.lastrowid,))
+
+
+def renew_lease(conn, run_id, worker_id, seconds=DEFAULT_LEASE_SECONDS):
+    """
+    Extend a lease. False means it is no longer yours — it expired and someone
+    else took the location — and the caller must stop rather than carry on
+    writing over whoever took over.
+    """
+    db.begin_immediate(conn)
+    cur = conn.execute(
+        """UPDATE publish_run
+              SET heartbeat_at = datetime('now'),
+                  lease_expires_at = datetime('now', ? || ' seconds')
+            WHERE id = ? AND worker_id = ? AND state = ?""",
+        (f"+{int(seconds)}", run_id, worker_id, RUNNING))
+    return cur.rowcount == 1
+
+
+def complete_run(conn, run_id, worker_id, created=0, updated=0, deleted=0, error=None):
+    """
+    Finish a run and release the location.
+
+    False if the lease had already been lost, in which case the counts are not
+    recorded: they would describe writes another worker has since redone.
+    """
+    db.begin_immediate(conn)
+    cur = conn.execute(
+        """UPDATE publish_run
+              SET state = ?, finished_at = datetime('now'),
+                  created = ?, updated = ?, deleted = ?, error = ?
+            WHERE id = ? AND worker_id = ? AND state = ?""",
+        (FAILED if error else SUCCEEDED, created, updated, deleted, error,
+         run_id, worker_id, RUNNING))
+    return cur.rowcount == 1
+
+
+def break_lease(conn, principal, location_id):
+    """
+    Release a location by hand. Administrative, and a last resort: a lease
+    expires on its own, so needing this means a worker is wedged rather than
+    dead — and breaking it while that worker is still alive allows two writers.
+    """
+    _require_admin(principal, "break a publishing lease")
+    db.begin_immediate(conn)
+    get_output_location(conn, location_id)
+    cur = conn.execute(
+        """UPDATE publish_run
+              SET state = ?, finished_at = datetime('now'),
+                  error = COALESCE(error, 'Lease broken by an administrator.')
+            WHERE location_id = ? AND state = ?""",
+        (EXPIRED, location_id, RUNNING))
+    return cur.rowcount
+
+
+def active_run(conn, location_id):
+    """The live run for a location, if one holds it. Expired ones are reaped."""
+    _reap_expired(conn, location_id)
+    return _row(conn, "SELECT * FROM publish_run WHERE location_id = ? AND state = ?",
+                (location_id, RUNNING))
+
+
+def last_run(conn, location_id):
+    return _row(conn,
+                "SELECT * FROM publish_run WHERE location_id = ? ORDER BY id DESC LIMIT 1",
+                (location_id,))
+
+
+def run_history(conn, location_id, limit=20):
+    return _rows(conn,
+                 "SELECT * FROM publish_run WHERE location_id = ? ORDER BY id DESC LIMIT ?",
+                 (location_id, limit))
+
+
+# ---------------------------------------------------------------------------
 # Expression trees
 # ---------------------------------------------------------------------------
 
