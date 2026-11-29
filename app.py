@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import sys
+from urllib.parse import urlsplit
 
 from flask import Flask, g, jsonify, redirect, request, render_template, url_for
 
@@ -140,6 +141,41 @@ def _require_sign_in():
     if request.path.startswith("/api/"):
         return jsonify({"error": "Not signed in", "login_url": url_for("auth.login")}), 401
     return redirect(url_for("auth.login"))
+
+
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+# Registered after _require_sign_in, so a request with no session is told that
+# first rather than being told about its content type.
+@app.before_request
+def _refuse_cross_site_writes():
+    """
+    Stand in for CSRF tokens on every request that changes something.
+
+    SameSite=Lax keeps the session cookie off cross-site requests, but "site"
+    means the registrable domain, so a page on a sibling subdomain still counts
+    as the same site. Two checks close that gap:
+
+      - Browsers send Origin on every POST, PUT and DELETE they make. One naming
+        a different host (or "null", from a sandboxed frame) is refused.
+      - A POST to /api/ must be sent as application/json. POST is the only
+        method another origin can send without a CORS preflight, and only as
+        a form or plain text; a JSON POST needs the preflight, which this
+        application never approves. PUT and DELETE always need it.
+
+    Requests with no Origin header are not browsers acting for someone, and
+    are judged by the content-type rule alone.
+    """
+    if request.method not in UNSAFE_METHODS:
+        return None
+    origin = request.headers.get("Origin")
+    if origin is not None and urlsplit(origin).netloc.lower() != request.host.lower():
+        app.logger.warning("refused %s %s from origin %s", request.method, request.path, origin)
+        return jsonify({"error": "Cross-site request refused"}), 403
+    if request.method == "POST" and request.path.startswith("/api/") and not request.is_json:
+        return jsonify({"error": "Send changes as application/json"}), 415
+    return None
 
 
 def rdn_value(dn):

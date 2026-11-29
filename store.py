@@ -925,6 +925,37 @@ def _validate_expression_json(expr):
         raise Conflict(f"Not a valid set expression: {e}") from e
 
 
+def expression_voucher(node):
+    """
+    Whose read access an expression's sources rest on: whoever last saved its
+    formula, or its owner for a row saved before that was recorded.
+    """
+    return node["expr_saved_by_dn"] or node["owner_dn"]
+
+
+def require_sources_still_readable(conn, node, voucher):
+    """
+    Refuse to evaluate a saved expression whose voucher can no longer read a
+    source group it reads directly.
+
+    Saving checks the saver's read access once. Without checking again, a
+    formula saved while someone could read a group would go on publishing that
+    group's membership long after their access was withdrawn, or after they
+    left. `voucher` is the Principal for expression_voucher(node).
+    """
+    expr = json.loads(node["expr_json"]) if node["expr_json"] else None
+    if expr is None:
+        return
+    try:
+        validate_expression_sources(conn, voucher, expr)
+    except PermissionDenied as e:
+        raise PermissionDenied(
+            f"'{node['name']}' (#{node['id']}) was saved by {voucher.dn}, who can no longer "
+            f"read everything it reads, so it is not evaluated: {e}. Someone who can "
+            "read its sources needs to save it again."
+        ) from e
+
+
 def validate_expression_sources(conn, principal, expr):
     """
     Refuse to save an expression that reads a source group the principal has no
@@ -1218,9 +1249,11 @@ def _create_node(conn, principal, parent_id, name, kind, owner_dn, expr, descrip
 
     cur = _guard_integrity(lambda: conn.execute(
         """INSERT INTO expression_node
-               (parent_id, name, kind, owner_dn, owner_key, expr_json, description)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (parent_id, name, kind, owner, _norm(owner), expr_json, description),
+               (parent_id, name, kind, owner_dn, owner_key, expr_json, expr_saved_by_dn,
+                description)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (parent_id, name, kind, owner, _norm(owner), expr_json,
+         principal.dn if expr is not None else None, description),
     ))
     node_id = cur.lastrowid
 
@@ -1260,6 +1293,8 @@ def update_expression(conn, principal, node_id, expr=None, name=None, descriptio
         validate_expression_references(conn, principal, expr, node_id=node_id)
         sets.append("expr_json = ?")
         args.append(json.dumps(expr))
+        sets.append("expr_saved_by_dn = ?")
+        args.append(principal.dn)
     if name is not None:
         sets.append("name = ?")
         args.append(name)

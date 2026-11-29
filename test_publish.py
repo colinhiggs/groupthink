@@ -7,16 +7,21 @@ Run with:  python -m unittest test_publish -v
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 os.environ.setdefault("LDAP_MOCK", "1")
 
 import config  # noqa: E402
 import db  # noqa: E402
+import identity  # noqa: E402
 import ldap_client  # noqa: E402
 import publish  # noqa: E402
 import store  # noqa: E402
 
 ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
+# Saves the fixtures. A real admin in the mock directory, because publishing
+# re-checks that whoever saved an expression can still read its sources.
+SAVER = "uid=alice,ou=people,dc=example,dc=com"
 GROUPS_BASE = "ou=groups,dc=example,dc=com"
 ENG = f"cn=engineering,{GROUPS_BASE}"
 MANAGERS = f"cn=managers,{GROUPS_BASE}"
@@ -49,7 +54,7 @@ class Base(unittest.TestCase):
         ldap_client.mock_output_reset()
         self.conn = db.init_db(db.connect(":memory:"))
         self.addCleanup(self.conn.close)
-        self.admin = store.Principal.create("uid=root", [ADMIN_GROUP])
+        self.admin = store.Principal.create(SAVER, [ADMIN_GROUP])
         self.server = store.add_server(self.conn, self.admin, "mock", "ldap://mock")
         store.add_source_branch(self.conn, self.admin, self.server, GROUPS_BASE, "Src")
 
@@ -367,6 +372,72 @@ class TestEvaluationIsNotCallerScoped(Base):
 
     def test_the_system_principal_is_an_administrator(self):
         self.assertTrue(publish.system_principal().is_admin)
+
+
+class TestRevokedAccessStopsPublishing(Base):
+    """
+    A run evaluates with full rights, so it re-checks on the saver's behalf:
+    a formula only publishes while whoever saved it can still read its sources.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.area = self.folder("area")
+        store.grant_expression_access(self.conn, self.admin, ONCALL, self.area, "write")
+        src = store.list_source_branches(self.conn)[0]["id"]
+        self.grant = store.grant_source_read(self.conn, self.admin, ONCALL, src)
+        self.bob = store.Principal.create(BOB, [ONCALL])
+        self.team = store.create_expression(self.conn, self.bob, "team", group(ENG),
+                                            parent_id=self.area)
+        self.location(self.area)
+
+    def made(self, report):
+        return {c["dn"] for c in report["create"]}
+
+    def revoke(self):
+        store.revoke_permission(self.conn, self.admin, self.grant)
+
+    def test_publishes_while_the_saver_can_read_the_sources(self):
+        r = self.only(self.preview())
+        self.assertIsNone(r["error"])
+        self.assertIn(f"cn=team,{BASE}", self.made(r))
+
+    def test_stops_once_the_savers_access_is_revoked(self):
+        self.revoke()
+        r = self.only(self.preview())
+        self.assertIn("'team'", r["error"])
+        self.assertIn(BOB, r["error"])
+        self.assertEqual(r["create"], [])
+
+    def test_stops_once_the_saver_has_left_the_directory(self):
+        with mock.patch.object(identity, "user_exists", lambda dn, conn=None: dn != BOB):
+            r = self.only(self.preview())
+        self.assertIn("'team'", r["error"])
+
+    def test_an_expression_reading_it_through_a_reference_stops_too(self):
+        self.expr("derived", minus(ref(self.team), group(MANAGERS)), parent=self.area)
+        self.revoke()
+        self.assertIn("'team'", self.only(self.preview())["error"])
+
+    def test_saving_again_by_someone_with_access_restores_it(self):
+        self.revoke()
+        store.update_expression(self.conn, self.admin, self.team, expr=group(ENG))
+        self.assertEqual(store.get_node(self.conn, self.team)["expr_saved_by_dn"], SAVER)
+        r = self.only(self.preview())
+        self.assertIsNone(r["error"])
+        self.assertIn(f"cn=team,{BASE}", self.made(r))
+
+    def test_renaming_does_not_change_who_vouches_for_it(self):
+        store.update_expression(self.conn, self.admin, self.team, name="team2")
+        self.assertEqual(store.get_node(self.conn, self.team)["expr_saved_by_dn"], BOB)
+
+    def test_a_row_saved_before_this_was_recorded_falls_back_to_its_owner(self):
+        self.conn.execute("UPDATE expression_node SET expr_saved_by_dn = NULL WHERE id = ?",
+                          (self.team,))
+        node = store.get_node(self.conn, self.team)
+        self.assertEqual(store.expression_voucher(node), BOB)   # Bob owns it
+        self.revoke()
+        self.assertIn(BOB, self.only(self.preview())["error"])
 
 
 class TestThroughTheApi(unittest.TestCase):

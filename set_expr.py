@@ -123,7 +123,10 @@ def referenced_group_dns(node, out=None):
 
 def _leaf_filter(node):
     if node["type"] == "group":
-        return f"(memberOf={node['dn']})"
+        # Escaped per RFC 4515: a DN may legitimately contain parentheses or an
+        # asterisk, which would otherwise change the filter's structure.
+        from ldap3.utils.conv import escape_filter_chars
+        return f"(memberOf={escape_filter_chars(node['dn'])})"
     raise ExprError(f"Unknown leaf type: {node['type']}")
 
 

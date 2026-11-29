@@ -893,8 +893,10 @@ def member_of(dn):
             groups = set(conn.entries[0].memberOf.values)
             conn.unbind()
             return groups
-        # If memberOf is not available, search for groups that have this member
-        group_filter = f"(&(objectClass=groupOfNames)(member={dn}))"
+        # If memberOf is not available, search for groups that have this member.
+        # Escaped: a DN can contain parentheses, as in cn=Smith (Contractor).
+        from ldap3.utils.conv import escape_filter_chars
+        group_filter = f"(&(objectClass=groupOfNames)(member={escape_filter_chars(dn)}))"
         conn.search(search_base=base_dn, search_filter=group_filter, search_scope=SUBTREE, attributes=["dn"])
         groups = {entry.entry_dn for entry in conn.entries}
         conn.unbind()

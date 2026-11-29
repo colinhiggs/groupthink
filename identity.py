@@ -561,6 +561,24 @@ def list_users(conn=None):
     return sorted(seen.values(), key=lambda u: (u["name"] or u["dn"]).lower())
 
 
+def principal_for(dn, conn=None):
+    """
+    The Principal for a DN the database holds, such as an owner or whoever saved
+    an expression, as opposed to someone signed in right now.
+
+    A person gets their current groups. Anything else stands for itself as a
+    group, which is how a group owner's grants apply. A person who has since
+    left the directory ends up there too, holding no grants, which is the
+    answer every check asking about them should get.
+    """
+    if conn is None:
+        with db.session() as owned:
+            return principal_for(dn, owned)
+    if user_exists(dn, conn):
+        return store.Principal.create(dn, groups_for(dn, conn))
+    return store.Principal.create(dn, [dn])
+
+
 def groups_for(dn, conn=None):
     """
     The groups a user belongs to, asked of the directory that holds them.

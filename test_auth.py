@@ -156,6 +156,103 @@ class TestMockLogin(Base):
             self.assertNotIn("user_dn", s)
 
 
+class TestSignOutEndsTheSession(Base):
+    """A signed cookie cannot be withdrawn, so signing out has to end its row too."""
+
+    def cookie(self, client):
+        return client.get_cookie("session").value
+
+    def other_browser(self, cookie=None):
+        other = self.app_module.app.test_client()
+        if cookie is not None:
+            other.set_cookie("session", cookie)
+        return other
+
+    def test_a_copied_cookie_stops_working_after_sign_out(self):
+        self.sign_in()
+        copied = self.cookie(self.client)
+        thief = self.other_browser(copied)
+        self.assertEqual(thief.get("/api/branches").status_code, 200)
+
+        self.client.post("/auth/logout")
+        self.assertEqual(thief.get("/api/branches").status_code, 401)
+
+    def test_signing_out_one_browser_leaves_another_signed_in(self):
+        self.sign_in()
+        second = self.other_browser()
+        second.post("/auth/mock/login", data={"user_dn": ALICE})
+        self.client.post("/auth/logout")
+        self.assertEqual(second.get("/api/branches").status_code, 200)
+
+    def test_an_expired_session_is_signed_out(self):
+        self.sign_in()
+        import db
+        with db.session() as conn:
+            conn.execute("UPDATE login_session SET expires_at = datetime('now', '-1 second')")
+        self.assertEqual(self.client.get("/api/branches").status_code, 401)
+
+    def test_a_cookie_without_a_session_row_is_not_signed_in(self):
+        # As a cookie from before sessions were recorded would look.
+        with self.client.session_transaction() as s:
+            s["user_dn"] = ALICE
+        self.assertEqual(self.client.get("/api/branches").status_code, 401)
+
+    def test_a_session_id_cannot_be_moved_to_another_user(self):
+        self.sign_in(BOB)
+        with self.client.session_transaction() as s:
+            s["user_dn"] = ALICE      # only possible with the secret key
+        self.assertEqual(self.client.get("/api/branches").status_code, 401)
+
+    def test_only_a_hash_of_the_session_id_is_stored(self):
+        self.sign_in()
+        with self.client.session_transaction() as s:
+            sid = s["sid"]
+        import db
+        with db.session() as conn:
+            stored = [r["id_hash"] for r in conn.execute("SELECT id_hash FROM login_session")]
+        self.assertEqual(len(stored), 1)
+        self.assertNotIn(sid, stored)
+
+
+class TestCrossSiteWrites(Base):
+    def setUp(self):
+        super().setUp()
+        self.sign_in()
+
+    def create(self, **kwargs):
+        return self.client.post("/api/nodes", **kwargs)
+
+    def test_a_form_post_to_the_api_is_refused(self):
+        res = self.create(data={"kind": "folder", "name": "x"})
+        self.assertEqual(res.status_code, 415)
+
+    def test_a_plain_text_post_to_the_api_is_refused(self):
+        res = self.create(data='{"kind": "folder", "name": "x"}', content_type="text/plain")
+        self.assertEqual(res.status_code, 415)
+
+    def test_a_foreign_origin_is_refused(self):
+        for origin in ("https://evil.example.com", "http://localhost.evil.com", "null"):
+            res = self.create(json={"kind": "folder", "name": "x"}, headers={"Origin": origin})
+            self.assertEqual(res.status_code, 403, origin)
+        res = self.client.delete("/api/impersonate", headers={"Origin": "https://evil.example.com"})
+        self.assertEqual(res.status_code, 403)
+
+    def test_sign_out_from_a_foreign_origin_is_refused(self):
+        self.client.post("/auth/logout", headers={"Origin": "https://evil.example.com"})
+        self.assertEqual(self.client.get("/api/branches").status_code, 200)
+
+    def test_same_origin_json_is_allowed(self):
+        res = self.create(json={"kind": "folder", "name": "x"}, headers={"Origin": "http://localhost"})
+        self.assertEqual(res.status_code, 201, res.get_json())
+
+    def test_json_without_an_origin_is_allowed(self):
+        self.assertEqual(self.create(json={"kind": "folder", "name": "y"}).status_code, 201)
+
+    def test_reads_are_unaffected(self):
+        res = self.client.get("/api/branches", headers={"Origin": "https://evil.example.com"})
+        self.assertEqual(res.status_code, 200)
+
+
 class TestImpersonation(Base):
     def test_admin_can_impersonate_and_takes_on_their_permissions(self):
         self.sign_in(ALICE)

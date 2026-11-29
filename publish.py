@@ -33,6 +33,7 @@ not as whoever pressed the button happens to see it.
 """
 
 import config
+import identity
 import ldap_client
 import set_expr
 import store
@@ -84,7 +85,7 @@ class Evaluator:
     recomputed once per reference.
     """
 
-    def __init__(self, conn, principal=None, ldap=ldap_client):
+    def __init__(self, conn, principal=None, ldap=ldap_client, voucher_for=None):
         self.conn = conn
         self.principal = principal or system_principal()
         self.ldap = ldap
@@ -92,6 +93,14 @@ class Evaluator:
         self._results = {}
         self._resolve = store.resolver_for(conn, self.principal)
         self.source_reads = 0
+        # Who each expression's source reads rest on, looked up once per run.
+        self._voucher_for = voucher_for or (lambda dn: identity.principal_for(dn, conn))
+        self._vouchers = {}
+
+    def _voucher(self, dn):
+        if dn not in self._vouchers:
+            self._vouchers[dn] = self._voucher_for(dn)
+        return self._vouchers[dn]
 
     def group_members(self, dn):
         if dn not in self._groups:
@@ -123,6 +132,11 @@ class Evaluator:
         if expr is None:
             self._results[node_id] = set()
             return self._results[node_id]
+        # The run evaluates with full rights, so it has to ask on the saver's
+        # behalf whether they can still read what this reads.
+        node = store.get_node(self.conn, node_id)
+        store.require_sources_still_readable(
+            self.conn, node, self._voucher(store.expression_voucher(node)))
         # Seed with a placeholder so a cycle that somehow reached the database
         # cannot loop here; store.py refuses to save one.
         self._results[node_id] = set()

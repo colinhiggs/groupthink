@@ -130,6 +130,13 @@ CREATE TABLE IF NOT EXISTS expression_node (
 
     description TEXT,
 
+    -- Who last saved expr_json. Their read access to its source groups was
+    -- checked then, and publishing checks it again, so a formula stops being
+    -- published once the person who vouched for it can no longer read what it
+    -- reads. NULL for folders, and for rows saved before this was recorded,
+    -- where the owner is checked instead.
+    expr_saved_by_dn TEXT,
+
     -- Materialised path of ancestor ids including self, e.g. '/1/4/9/'.
     -- Makes "everything under node N" a single indexed LIKE instead of a
     -- recursive walk, which matters because every permission check needs it.
@@ -388,3 +395,23 @@ BEGIN
     SELECT RAISE(ABORT, 'source permissions must name a source branch')
     WHERE NOT EXISTS (SELECT 1 FROM source_branch WHERE id = NEW.source_branch_id);
 END;
+
+
+-- ---------------------------------------------------------------------------
+-- Sign-in sessions
+-- ---------------------------------------------------------------------------
+--
+-- The session cookie is signed but held by the browser, so on its own it
+-- cannot be withdrawn: a copy taken before sign-out would keep working until it
+-- expired. Each sign-in therefore gets a row here, the cookie carries its id,
+-- and a request is only signed in while the row exists. Signing out deletes it.
+-- Only a hash of the id is stored, so a copy of this table signs nobody in.
+
+CREATE TABLE IF NOT EXISTS login_session (
+    id_hash     TEXT PRIMARY KEY,
+    user_dn     TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_login_session_expiry ON login_session(expires_at);

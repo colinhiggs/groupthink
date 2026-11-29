@@ -207,6 +207,7 @@ ADDITIVE_COLUMNS = (
     ("output_location", "bind_password_env", "TEXT"),
     ("output_location", "publish_interval_seconds", "INTEGER"),
     ("output_location", "paused", "INTEGER NOT NULL DEFAULT 0"),
+    ("expression_node", "expr_saved_by_dn", "TEXT"),
 )
 
 

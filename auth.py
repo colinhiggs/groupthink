@@ -36,13 +36,16 @@ rules make it safe to reason about:
     purpose is to reproduce that user's view faithfully.
 """
 
+import hashlib
 import logging
+import secrets
 
 from authlib.integrations.flask_client import OAuth
-from flask import (Blueprint, current_app, redirect, render_template, request,
+from flask import (Blueprint, current_app, g, redirect, render_template, request,
                    session, url_for)
 
 import config
+import db
 import identity as identity_module
 import ldap_client
 import store
@@ -58,6 +61,10 @@ SESSION_USER_DN = "user_dn"
 SESSION_EMAIL = "email"
 SESSION_NAME = "name"
 SESSION_PROVIDER = "provider"
+# Names this sign-in's row in login_session. The cookie is signed, but a signed
+# cookie cannot be withdrawn; the row can, and the cookie only counts while its
+# row exists.
+SESSION_ID = "sid"
 SESSION_IMPERSONATING = "impersonating_dn"
 
 MOCK_PROVIDER = "mock"
@@ -91,17 +98,43 @@ def init_app(app):
 # Session state
 # ---------------------------------------------------------------------------
 
+def _hash_session_id(sid):
+    return hashlib.sha256(sid.encode("utf-8")).hexdigest()
+
+
 def signed_in():
-    return bool(session.get(SESSION_USER_DN))
+    """
+    Whether this request's cookie is a sign-in that is still on record.
+
+    A cookie with the right signature is not enough: it has to name a
+    login_session row that has not been ended or expired, so signing out (or
+    deleting the row) really does sign that cookie out, copies included.
+    Answered once per request.
+    """
+    if "signed_in" in g:
+        return g.signed_in
+    sid, dn = session.get(SESSION_ID), session.get(SESSION_USER_DN)
+    valid = False
+    if sid and dn:
+        with db.session() as conn:
+            row = conn.execute(
+                """SELECT user_dn FROM login_session
+                    WHERE id_hash = ? AND expires_at > datetime('now')""",
+                (_hash_session_id(sid),)).fetchone()
+        valid = row is not None and row["user_dn"] == dn
+    g.signed_in = valid
+    return valid
 
 
 def real_user_dn():
     """The DN that actually signed in, ignoring any impersonation."""
-    return session.get(SESSION_USER_DN)
+    return session.get(SESSION_USER_DN) if signed_in() else None
 
 
 def effective_user_dn():
     """The DN the request should act as."""
+    if not signed_in():
+        return None
     return session.get(SESSION_IMPERSONATING) or session.get(SESSION_USER_DN)
 
 
@@ -158,11 +191,21 @@ def _establish_session(dn, email, name, provider):
     # Rotate the session id on privilege change so a cookie captured before
     # sign-in cannot be replayed as an authenticated one.
     session.clear()
+    sid = secrets.token_urlsafe(32)
+    lifetime = int(current_app.permanent_session_lifetime.total_seconds())
+    with db.session() as conn:
+        conn.execute("DELETE FROM login_session WHERE expires_at <= datetime('now')")
+        conn.execute(
+            """INSERT INTO login_session (id_hash, user_dn, expires_at)
+               VALUES (?, ?, datetime('now', ?))""",
+            (_hash_session_id(sid), dn, f"+{lifetime} seconds"))
+    session[SESSION_ID] = sid
     session[SESSION_USER_DN] = dn
     session[SESSION_EMAIL] = email
     session[SESSION_NAME] = name
     session[SESSION_PROVIDER] = provider
     session.permanent = True
+    g.signed_in = True
     log.info("sign-in: %s via %s", dn, provider)
 
 
@@ -324,7 +367,15 @@ def stop_impersonating():
 @bp.post("/auth/logout")
 def logout():
     who = real_user_dn()
+    sid = session.get(SESSION_ID)
+    if sid:
+        # Ending the row is what signs out every copy of this cookie, not just
+        # the one in this browser.
+        with db.session() as conn:
+            conn.execute("DELETE FROM login_session WHERE id_hash = ?",
+                         (_hash_session_id(sid),))
     session.clear()
+    g.signed_in = False
     if who:
         log.info("sign-out: %s", who)
     return redirect(url_for("auth.login"))

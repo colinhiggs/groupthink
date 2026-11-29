@@ -26,6 +26,9 @@ import publish_worker  # noqa: E402
 import store  # noqa: E402
 
 ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
+# Saves the fixtures. A real admin in the mock directory, because publishing
+# re-checks that whoever saved an expression can still read its sources.
+SAVER = "uid=alice,ou=people,dc=example,dc=com"
 GROUPS_BASE = "ou=groups,dc=example,dc=com"
 ENG = f"cn=engineering,{GROUPS_BASE}"
 
@@ -46,7 +49,7 @@ class Base(unittest.TestCase):
         db.bootstrap(self.path)
         ldap_client.mock_output_reset()
 
-        self.admin = store.Principal.create("uid=root", [ADMIN_GROUP])
+        self.admin = store.Principal.create(SAVER, [ADMIN_GROUP])
         conn = self.conn()
         server = store.add_server(conn, self.admin, "s", "ldap://x")
         store.add_source_branch(conn, self.admin, server, GROUPS_BASE, "Src")

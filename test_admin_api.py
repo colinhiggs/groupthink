@@ -14,6 +14,9 @@ os.environ.setdefault("LDAP_MOCK", "1")
 import config  # noqa: E402
 
 ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
+# Saves the fixtures. A real admin in the mock directory, because publishing
+# re-checks that whoever saved an expression can still read its sources.
+SAVER = "uid=alice,ou=people,dc=example,dc=com"
 ALICE = "uid=alice,ou=people,dc=example,dc=com"      # admin
 BOB = "uid=bob,ou=people,dc=example,dc=com"          # not
 GROUPS_BASE = "ou=groups,dc=example,dc=com"
@@ -423,7 +426,7 @@ class TestPublicationPlanDirectly(unittest.TestCase):
         config.reload({"GROUPTHINK_ADMIN_GROUP": ADMIN_GROUP})
         self.conn = db.init_db(db.connect(":memory:"))
         self.addCleanup(self.conn.close)
-        self.admin = store.Principal.create("uid=root", [ADMIN_GROUP])
+        self.admin = store.Principal.create(SAVER, [ADMIN_GROUP])
         self.server = store.add_server(self.conn, self.admin, "s", "ldap://x")
         store.add_source_branch(self.conn, self.admin, self.server, GROUPS_BASE, "Src")
 

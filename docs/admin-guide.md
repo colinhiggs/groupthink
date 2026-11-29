@@ -108,6 +108,20 @@ beyond a quick trial; `app.run()` in `app.py` is Flask's development server.
 it defaults on unless explicitly set to `0`, so serve over HTTPS or set it
 to `0` for a plain-HTTP internal trial only.
 
+### Sessions and cross-site requests
+
+- **Sessions are recorded in the database.** The cookie is signed, but a
+  request only counts as signed in while the database still has a record of
+  that sign-in. Signing out deletes the record, so a copy of the cookie
+  stops working too. A session ends 12 hours after sign-in, however active
+  it is. When you upgrade to this version, everyone is signed out once,
+  because older cookies have no record.
+- **Cross-site requests are refused.** Any request that changes something
+  and carries an `Origin` header for another host is refused with 403. A
+  POST to `/api/` must be sent as `application/json`, or it's refused with
+  415. Behind a reverse proxy, make sure it passes the original `Host`
+  header through, or same-site requests will be refused as cross-site.
+
 ## Configuration reference
 
 Every setting can come from an environment variable, or from a JSON file
@@ -512,6 +526,14 @@ for that tick rather than queued.
   account your directory admin created with write access to exactly the
   branch it writes and nothing else, so a wrong base DN is refused by the
   directory itself rather than acted on.
+- **Revoked access stops publishing**: a run evaluates with full rights, so
+  it checks again on behalf of whoever last saved each expression's formula.
+  This is the owner for expressions saved before that was recorded. If
+  they can no longer read one of its source groups, because a grant was
+  revoked or they left the directory, that location's run fails and the
+  error names the expression and the person. Anything that references the
+  expression is stopped too. Someone who can read its sources needs to save
+  it again.
 
 ## The admin page
 
@@ -564,3 +586,9 @@ by hand to see what the application currently thinks is due.
 died. Wait for the lease to expire on its own, or break it from the admin
 page if you're sure the worker isn't still alive (breaking a lease while its
 worker is still running risks two writers on the same subtree).
+
+**A run fails saying an expression "was saved by … who can no longer read
+everything it reads"** — the person who last saved that expression has lost
+read access to one of its source groups, or left the directory. Either
+restore their access, or have someone who can read the sources open the
+expression and save it again.

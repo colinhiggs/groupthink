@@ -167,6 +167,15 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(sorted(r["name"] for r in store.roots(conn)), ["area", "area (2)"])
         conn.close()
 
+    def test_saved_by_column_reaches_an_existing_database(self):
+        db.bootstrap(self.path)
+        conn = db.connect(self.path)
+        conn.execute("ALTER TABLE expression_node DROP COLUMN expr_saved_by_dn")
+        conn.commit()
+        conn.close()
+        summary = db.bootstrap(self.path)
+        self.assertIn("expression_node.expr_saved_by_dn", summary["added_columns"])
+
     def test_columns_added_later_reach_an_existing_database(self):
         # CREATE TABLE IF NOT EXISTS does nothing to a table that already
         # exists, so a new column in schema.sql never arrives without this.
@@ -188,7 +197,7 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(sorted(summary["added_columns"]), expected)
         conn = db.connect(self.path)
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(output_location)")}
-        self.assertTrue(set(c for _, c, _ in db.ADDITIVE_COLUMNS) <= cols)
+        self.assertTrue(set(c for t, c, _ in db.ADDITIVE_COLUMNS if t == "output_location") <= cols)
         conn.close()
         # And it is not repeated.
         self.assertIsNone(db.bootstrap(self.path))

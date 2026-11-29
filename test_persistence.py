@@ -49,6 +49,33 @@ class Base(unittest.TestCase):
         self.src = store.add_source_branch(self.conn, self.admin, self.server, SRC_BASE, "Groups")
 
 
+class TestFiltersAreEscaped(unittest.TestCase):
+    """A DN may contain characters that mean something in an LDAP filter."""
+
+    def test_parentheses_in_a_group_dn_are_escaped(self):
+        f = set_expr.compile_filter(expr_group("cn=Smith (Contractor),ou=g,dc=x"))
+        self.assertEqual(f, "(memberOf=cn=Smith \\28Contractor\\29,ou=g,dc=x)")
+
+    def test_a_dn_cannot_rewrite_the_filter(self):
+        f = set_expr.compile_filter(expr_union(expr_group("x)(objectClass=*"),
+                                               expr_group("cn=b,dc=x")))
+        self.assertEqual(f, "(|(memberOf=x\\29\\28objectClass=\\2a)(memberOf=cn=b,dc=x))")
+
+    def test_member_of_escapes_the_dn_it_searches_for(self):
+        from unittest import mock
+        import ldap_client
+
+        conn = mock.MagicMock()
+        conn.entries = []
+        with mock.patch.object(ldap_client, "USE_MOCK", False), \
+             mock.patch.object(ldap_client, "_get_real_connection", return_value=conn), \
+             mock.patch.dict(os.environ, {"LDAP_BASE_DN": "dc=x"}):
+            ldap_client.member_of("cn=Smith (Contractor),dc=x")
+        searched = [c.kwargs["search_filter"] for c in conn.search.call_args_list]
+        self.assertIn("(&(objectClass=groupOfNames)(member=cn=Smith \\28Contractor\\29,dc=x))",
+                      searched)
+
+
 class TestConfig(unittest.TestCase):
     def test_env_overrides_config_file(self):
         with tempfile.TemporaryDirectory() as d:
