@@ -21,6 +21,7 @@ If you're setting up or administering the application itself, see the
 - [Permissions: who can see and change what](#permissions-who-can-see-and-change-what)
 - [Circular references and why they're refused](#circular-references-and-why-theyre-refused)
 - [Publishing: from expression to a real group](#publishing-from-expression-to-a-real-group)
+  - [If access changes after you save](#if-access-changes-after-you-save)
 - [If you're an administrator: viewing as another user](#if-youre-an-administrator-viewing-as-another-user)
 
 ---
@@ -40,6 +41,12 @@ If sign-in succeeds but you land on an error saying no matching directory
 entry was found, or that your sign-in matched more than one entry, that's
 something your administrator needs to fix on their end — see them, not this
 guide.
+
+A sign-in lasts 12 hours from when you signed in, however much you use it,
+and then you're asked to sign in again. **Sign out** ends that sign-in
+completely, not just in the current tab: anyone holding a copy of it is
+signed out too. Signing out in one browser doesn't affect a separate
+sign-in in another browser or device.
 
 ## The building canvas
 
@@ -120,6 +127,9 @@ starts over.
 - **Resolved members** lists everyone the expression currently evaluates
   to, with a running count — this reflects the directory's *current* state,
   live, not what was true whenever it was last saved or published.
+  It only works for source groups you have read access to, the same rule
+  saving uses. If the canvas holds a group you can't read, the member list
+  stays empty and the **LDAP filter** box shows the reason instead.
 
 ## Saving an expression
 
@@ -135,9 +145,14 @@ eventually, where it gets published into LDAP are both determined by
 [Publishing](#publishing-from-expression-to-a-real-group)).
 
 If the save is refused — most often because it would create a
-[circular reference](#circular-references-and-why-theyre-refused), or
-because you don't have write access at the chosen location — the reason is
-shown next to the Save button in plain language.
+[circular reference](#circular-references-and-why-theyre-refused), because
+you don't have write access at the chosen location, or because it uses a
+source group you don't have read access to — the reason is shown next to the
+Save button in plain language.
+
+Saving also records you as the person who last saved this expression's
+formula. That matters for publishing: see
+[If access changes after you save](#if-access-changes-after-you-save).
 
 ## Editing a saved expression
 
@@ -171,8 +186,9 @@ somewhere, you don't currently have write access there — ask whoever owns
 that part of the tree, or an administrator.
 
 Read access to a *source* group (as opposed to a saved expression) is
-granted separately, per source branch, and is what determines which raw
-LDAP groups even show up as searchable leaves for you.
+granted separately, per source branch. It determines which raw LDAP groups
+even show up as searchable leaves for you, and which ones you can preview
+or save in an expression.
 
 ## Circular references and why they're refused
 
@@ -207,6 +223,24 @@ whatever's published there updates on the next run.
 The **Resolved members** panel on the canvas always shows the *current*
 live evaluation regardless of publishing status — it's the fastest way to
 check what an expression would produce before it's ever written anywhere.
+
+### If access changes after you save
+
+An expression only keeps publishing while **the person who last saved its
+formula** can still read every source group it uses directly. For
+expressions saved before this was recorded, the owner is checked instead.
+
+If that person loses read access to one of those groups, because a grant
+was removed or they've left the organisation, the expression stops
+publishing, and so does anything that references it. In fact the whole
+output location it publishes to stops being updated until it's fixed:
+nothing there is changed or removed, but nothing is written either. An
+administrator sees an error naming the expression and the person when they
+preview or run publishing.
+
+To get it publishing again, someone who can read all of its source groups
+opens it with **edit** and saves it. Renaming it isn't enough: only saving
+the formula records a new person.
 
 ## If you're an administrator: viewing as another user
 
