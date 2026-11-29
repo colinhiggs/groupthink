@@ -182,11 +182,26 @@ day — but `LDAP_MOCK` and the bind credentials named by each server's
 | `LDAP_USER_FILTER` | Which entries count as people (default `(objectClass=inetOrgPerson)`) |
 | `LDAP_GROUP_FILTER` | Which entries count as groups (default `(objectClass=groupOfNames)`) |
 | `LDAP_CONTAINER_FILTER` | Which entries count as containers/OUs when browsing |
+| `LDAP_CA_CERTS` | Path to a PEM bundle of extra CAs to trust, for a directory whose certificate comes from a private CA. Applies to every connection. |
 
 For anything beyond a single directory, prefer registering servers and
 branches on the admin page — that's how the application supports **multiple**
 source and output directories, which these single-value environment
 variables can't express.
+
+### TLS and certificates
+
+Every connection over `ldaps://` or StartTLS checks the directory's
+certificate and hostname, against the system's trusted CAs plus
+`LDAP_CA_CERTS` if it's set. A certificate that doesn't check out is a
+connection failure, not a warning. Accepting it would let anyone on the
+network path read the bind passwords and answer with group memberships of
+their choosing, and every permission here is a group membership.
+
+For a server registered with StartTLS, TLS is negotiated *before* the bind,
+so the password never travels in clear text. Prefer `ldaps://` or StartTLS
+for every server. A plain `ldap://` server without StartTLS sends its bind
+password unencrypted.
 
 ### OAuth2 providers
 

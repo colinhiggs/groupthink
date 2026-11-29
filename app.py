@@ -1135,9 +1135,10 @@ def api_preview():
     Returns the compiled LDAP filter, the resolved member list (computed
     directly in Python from real group membership), and a count.
 
-    References to saved expressions are expanded through the store, and each
-    expansion is an authorised read — so a preview can never show membership
-    the caller could not have read directly.
+    Source groups are checked against the caller's read grants exactly as a
+    save would check them, and references to saved expressions are expanded
+    through the store, where each expansion is an authorised read — so a
+    preview can never show membership the caller could not have read directly.
     """
     body = request.get_json(force=True, silent=True) or {}
     tree = body.get("tree")
@@ -1145,6 +1146,11 @@ def api_preview():
         return jsonify({"error": "Missing 'tree' in request body"}), 400
 
     conn, principal = get_conn(), current_principal()
+    try:
+        set_expr.validate_structure(tree)
+    except set_expr.ExprError as e:
+        return jsonify({"error": f"Not a valid set expression: {e}"}), 400
+    store.validate_expression_sources(conn, principal, tree)
     resolve = store.resolver_for(conn, principal)
 
     try:
@@ -1306,6 +1312,8 @@ def api_create_node():
         parent_id = store.resolve_folder_path(
             conn, principal, body["folder_path"], create=True)
 
+    if body.get("owner_dn"):
+        _require_real_owner(body["owner_dn"])
     common = dict(parent_id=parent_id, owner_dn=body.get("owner_dn"),
                   description=body.get("description"))
     if kind == store.FOLDER:
@@ -1338,6 +1346,8 @@ def api_get_node(node_id):
 def api_update_node(node_id):
     conn, principal = get_conn(), current_principal()
     body = request.get_json(force=True, silent=True) or {}
+    if "owner_dn" in body:
+        _require_real_owner(body["owner_dn"])
     store.update_expression(conn, principal, node_id,
                             expr=body.get("expression"),
                             name=body.get("name"),
@@ -1399,6 +1409,21 @@ def _require_real_group(group_dn):
         raise store.Conflict(
             f"No group named {group_dn} in the directory. A grant to a group that "
             "does not exist would match nobody and fail silently."
+        )
+
+
+def _require_real_owner(owner_dn):
+    """
+    Refuse an owner that is neither a person nor a group in the directory.
+
+    An owner is shown to everyone who opens the node's access panel, admins
+    included, so an unchecked one is arbitrary text planted in other people's
+    pages as well as an ownership that matches nobody.
+    """
+    owner_dn = (owner_dn or "").strip() if isinstance(owner_dn, str) else None
+    if not owner_dn or not (identity.user_exists(owner_dn) or ldap_client.group_exists(owner_dn)):
+        raise store.Conflict(
+            f"No person or group named {owner_dn} in the directory, so it cannot own anything."
         )
 
 

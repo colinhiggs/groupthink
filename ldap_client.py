@@ -153,15 +153,40 @@ def _mock_member_display(dn):
 # Real LDAP backend (ldap3)
 # ---------------------------------------------------------------------------
 
-def _get_real_connection():
-    from ldap3 import Server, Connection, ALL
+def _tls():
+    """
+    Certificate checking for every connection, ldaps:// and StartTLS alike.
 
-    url = os.environ["LDAP_URL"]
-    bind_dn = os.environ.get("LDAP_BIND_DN")
-    bind_pw = os.environ.get("LDAP_BIND_PASSWORD")
-    server = Server(url, get_info=ALL)
-    conn = Connection(server, user=bind_dn, password=bind_pw, auto_bind=True)
-    return conn
+    ldap3 accepts any certificate unless told otherwise, which would let anyone
+    on the network path read the bind passwords and answer with group
+    memberships of their choosing — and every permission here is a group
+    membership. The system's trusted CAs are used, plus LDAP_CA_CERTS when a
+    directory's certificate comes from a private CA.
+    """
+    import ssl
+    from ldap3 import Tls
+
+    return Tls(validate=ssl.CERT_REQUIRED,
+               ca_certs_file=os.environ.get("LDAP_CA_CERTS") or None)
+
+
+def _open_connection(uri, bind_dn, password, start_tls=False):
+    from ldap3 import ALL, AUTO_BIND_NO_TLS, AUTO_BIND_TLS_BEFORE_BIND, Connection, Server
+
+    # StartTLS has to happen before the bind, not after it: binding first sends
+    # the password over the connection while it is still in clear text.
+    return Connection(
+        Server(uri, get_info=ALL, tls=_tls()),
+        user=bind_dn,
+        password=password,
+        auto_bind=AUTO_BIND_TLS_BEFORE_BIND if start_tls else AUTO_BIND_NO_TLS,
+    )
+
+
+def _get_real_connection():
+    return _open_connection(os.environ["LDAP_URL"],
+                            os.environ.get("LDAP_BIND_DN"),
+                            os.environ.get("LDAP_BIND_PASSWORD"))
 
 
 def _real_list_groups():
@@ -264,19 +289,10 @@ def _connection_for(server=None):
     if server is None:
         return _get_real_connection()
 
-    from ldap3 import Server, Connection, ALL
-
     pw_env = server.get("bind_password_env")
     password = os.environ.get(pw_env) if pw_env else None
-    conn = Connection(
-        Server(server["uri"], get_info=ALL),
-        user=server.get("bind_dn"),
-        password=password,
-        auto_bind=True,
-    )
-    if server.get("start_tls"):
-        conn.start_tls()
-    return conn
+    return _open_connection(server["uri"], server.get("bind_dn"), password,
+                            start_tls=bool(server.get("start_tls")))
 
 
 def search_groups(query, base_dn, limit=DEFAULT_SEARCH_LIMIT, server=None):

@@ -276,5 +276,84 @@ class TestBrowseExposesAccess(Base):
         self.assertEqual(area["access"], "read")
 
 
+class TestPreviewRespectsSourceGrants(Base):
+    """A preview shows membership, so it must be refused wherever a save would be."""
+
+    def preview(self, tree):
+        return self.client.post("/api/preview", json={"tree": tree})
+
+    def grant_bob_source_read(self):
+        import db
+        import store
+        conn = db.connect()
+        admin = store.Principal.create("system", [ADMIN_GROUP])
+        src = store.list_source_branches(conn)[0]
+        store.grant_source_read(conn, admin, ONCALL, src["id"])
+        conn.commit()
+        conn.close()
+
+    def test_ungranted_source_group_is_refused(self):
+        self.as_bob()
+        r = self.preview({"type": "group", "dn": ENG})
+        self.assertEqual(r.status_code, 403)
+        self.assertNotIn("members", r.get_json())
+
+    def test_ungranted_group_nested_in_an_operation_is_refused(self):
+        self.as_bob()
+        r = self.preview({"type": "op", "op": "minus", "children": [
+            {"type": "group", "dn": ENG}, {"type": "group", "dn": MANAGERS}]})
+        self.assertEqual(r.status_code, 403)
+
+    def test_granted_source_group_is_previewed(self):
+        self.grant_bob_source_read()
+        self.as_bob()
+        r = self.preview({"type": "group", "dn": ENG})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertGreater(r.get_json()["member_count"], 0)
+
+    def test_admin_may_preview_anything(self):
+        r = self.preview({"type": "group", "dn": ENG})
+        self.assertEqual(r.status_code, 200, r.get_json())
+
+    def test_malformed_tree_is_a_bad_request(self):
+        r = self.preview({"type": "op", "op": "union", "children": [{"type": "group", "dn": ENG}]})
+        self.assertEqual(r.status_code, 400)
+
+
+class TestOwnerMustBeInTheDirectory(Base):
+    """An owner is shown in other people's access panels, so it cannot be free text."""
+
+    CRAFTED = 'x" onmouseover="alert(1)" data-x="'
+
+    def create(self, owner):
+        return self.client.post("/api/nodes", json={
+            "kind": "folder", "name": "owned", "parent_id": self.top, "owner_dn": owner})
+
+    def test_unknown_owner_is_refused_on_create(self):
+        self.assertEqual(self.create(GHOST).status_code, 409)
+        self.assertEqual(self.create(self.CRAFTED).status_code, 409)
+
+    def test_unknown_owner_is_refused_on_update(self):
+        r = self.client.put(f"/api/nodes/{self.mid}", json={"owner_dn": self.CRAFTED})
+        self.assertEqual(r.status_code, 409)
+        self.assertNotEqual(self.access(self.mid)["owner"]["dn"], self.CRAFTED)
+
+    def test_refused_update_changes_nothing_else(self):
+        r = self.client.put(f"/api/nodes/{self.mid}", json={"name": "renamed", "owner_dn": GHOST})
+        self.assertEqual(r.status_code, 409)
+        self.assertNotEqual(self.client.get(f"/api/nodes/{self.mid}").get_json()["name"], "renamed")
+
+    def test_writer_cannot_plant_an_owner_either(self):
+        self.put(ONCALL, self.top, "write")
+        self.as_bob()
+        self.assertEqual(self.create(self.CRAFTED).status_code, 409)
+
+    def test_a_person_or_a_group_may_own(self):
+        self.assertEqual(self.create(BOB).status_code, 201)
+        r = self.client.post("/api/nodes", json={
+            "kind": "folder", "name": "group-owned", "parent_id": self.top, "owner_dn": ONCALL})
+        self.assertEqual(r.status_code, 201, r.get_json())
+
+
 if __name__ == "__main__":
     unittest.main()

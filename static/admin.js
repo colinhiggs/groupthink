@@ -55,10 +55,12 @@ function el(tag, cls, html) {
   return node;
 }
 
+// Safe in text and in quoted attribute values alike — see escapeHtml in app.js,
+// which this matches.
+const HTML_ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
 function esc(str) {
-  const d = document.createElement("div");
-  d.textContent = str ?? "";
-  return d.innerHTML;
+  return String(str ?? "").replace(/[&<>"']/g, ch => HTML_ESCAPES[ch]);
 }
 
 // --- servers ----------------------------------------------------------------

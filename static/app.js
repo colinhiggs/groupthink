@@ -1712,8 +1712,11 @@ function copyFilter() {
 
 // --- utils --------------------------------------------------------------
 
+// Escapes for both text and quoted attribute values. Serialising through
+// textContent/innerHTML is not enough on its own: it leaves quotes alone, so a
+// value containing `"` could close a title="…" attribute and add its own.
+const HTML_ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
 function escapeHtml(str) {
-  const div = document.createElement("div");
-  div.textContent = str ?? "";
-  return div.innerHTML;
+  return String(str ?? "").replace(/[&<>"']/g, ch => HTML_ESCAPES[ch]);
 }
