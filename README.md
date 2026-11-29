@@ -32,3 +32,55 @@ trying it out.
   permissions, and publishing/scheduling.
 - **[User Guide](docs/user-guide.md)** — building, saving, and managing set
   expressions day to day.
+
+## Upgrading from a version before November 2026
+
+A security review in November 2026 (commits `0598dfa` to `82ac2be`) tightened
+several defaults. An existing deployment may need some of the following
+before it works as it did. Each item links to the details in the Admin Guide.
+
+**Do before you upgrade**
+
+- **Rename bind password variables.** A server's or output location's
+  password variable must now be named `GROUPTHINK_BIND_<SOMETHING>`, such as
+  `GROUPTHINK_BIND_LDAP1`. Rename it in the environment and update the row on
+  the admin page. Until you do, connections for that row fail with an error
+  saying why. See [Bind password variables](docs/admin-guide.md#bind-password-variables).
+- **Make sure each directory's certificate is trusted.** Certificates and
+  hostnames are now checked on every `ldaps://` and StartTLS connection. If a
+  directory's certificate comes from a private CA, set `LDAP_CA_CERTS` to a
+  PEM bundle of that CA. See [TLS and certificates](docs/admin-guide.md#tls-and-certificates).
+- **Check how mock login is set.** Mock login now refuses to start alongside a
+  real directory (`LDAP_MOCK=0`) or an OAuth provider unless
+  `GROUPTHINK_UNSAFE_MOCK_LOGIN` is also set. It's also off by default
+  whenever an OAuth provider is configured. See
+  [Mock login outside evaluation](docs/admin-guide.md#mock-login-outside-evaluation).
+- **Pass the original `Host` header through any reverse proxy.** Requests
+  that change something are refused when their `Origin` names a different
+  host, so a proxy that rewrites `Host` would make the app's own requests
+  look cross-site. See [Sessions and cross-site requests](docs/admin-guide.md#sessions-and-cross-site-requests).
+
+**Check after you upgrade**
+
+- **Look at the next publishing run.** Publishing now checks that whoever
+  last saved each expression can still read its source groups. For older
+  expressions it checks the owner instead. An expression that fails this
+  stops its location's run with an error naming it. Restore that person's
+  access, or have someone who can read the sources save it again. See
+  [Safety mechanisms](docs/admin-guide.md#safety-mechanisms).
+- **If you run more than one directory**, check that no two servers'
+  source or identity branches overlap. New ones are refused, but branches
+  registered before the upgrade aren't re-checked. Groups used for
+  permissions, the admin group included, must sit inside a branch on the
+  directory that holds them. See
+  [One directory per namespace](docs/admin-guide.md#one-directory-per-namespace).
+
+**What users will notice**
+
+- Everyone is signed out once, and sessions now end 12 hours after sign-in
+  however active they are. Signing out also ends any copy of the session
+  cookie.
+- Preview refuses source groups the user has no read grant for, as saving
+  already did.
+- An expression's owner must be a person or group that exists in the
+  directory.
