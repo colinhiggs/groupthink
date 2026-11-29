@@ -3,7 +3,7 @@
   "configurations": [
     {
       "name": "ldap-groupthink",
-      "runtimeExecutable": ".venv/Scripts/python.exe",
+      "runtimeExecutable": ".venv/bin/python",
       "runtimeArgs": ["app.py"],
       "port": 5050,
       "autoPort": true
