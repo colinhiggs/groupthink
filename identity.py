@@ -56,6 +56,10 @@ this application did before there was anything to configure.
   email      Match the verified email against `attributes`, which defaults to
              mail and userPrincipalName.
 
+  dn         Take one claim as a DN as it stands, for a source that already
+             speaks in DNs — the default for REMOTE_USER sign-in. The entry
+             still has to exist in an identity branch.
+
   attribute  Match one claim against one directory attribute. This is the usual
              answer when a directory records the provider's own identifier, and
              it is a much stronger join than an email address, which people
@@ -235,6 +239,14 @@ def _resolve_email(spec, identity):
     return ("attrs", [(attr, identity.email) for attr in attributes])
 
 
+def _resolve_dn(spec, identity):
+    claim = _require(spec, "claim", "dn")
+    value = identity.claims.get(claim)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return ("dn", value.strip())
+
+
 def _resolve_attribute(spec, identity):
     claim = _require(spec, "claim", "attribute")
     attribute = _require(spec, "attribute", "attribute")
@@ -381,6 +393,7 @@ def _interpret(result, where):
 
 
 STRATEGIES = {
+    "dn": _resolve_dn,
     "email": _resolve_email,
     "attribute": _resolve_attribute,
     "template": _resolve_template,
@@ -393,6 +406,56 @@ def configured_resolvers():
     """The resolver list for this deployment, validated."""
     specs = config.current().identity_resolvers or list(DEFAULT_RESOLVERS)
     return validate_resolvers(specs)
+
+
+# ---------------------------------------------------------------------------
+# REMOTE_USER: a web server in front that has already authenticated someone
+# ---------------------------------------------------------------------------
+#
+# Apache (or another server) authenticates the request and passes the result to
+# the application as REMOTE_USER in the WSGI environment. The value might be the
+# DN the application wants, or it might be a login name, a Kerberos principal
+# (jdoe@EXAMPLE.COM) or a down-level logon name (EXAMPLE\jdoe). It is treated
+# like any other provider's assertion: an optional pattern takes it apart into
+# claims, and a resolver list of its own turns those into something to look up.
+# The same two rules hold — the directory gives the answer, and it must be a
+# person in an identity branch — so a pattern or resolver that is wrong can
+# match the wrong person, but never invent one.
+
+REMOTE_USER_PROVIDER = "remote_user"
+REMOTE_USER_CLAIM = "remote_user"
+DEFAULT_REMOTE_USER_RESOLVERS = ({"strategy": "dn", "claim": REMOTE_USER_CLAIM},)
+
+
+def configured_remote_user_resolvers():
+    """The resolver list for REMOTE_USER sign-in, validated."""
+    specs = config.current().remote_user_resolvers or list(DEFAULT_REMOTE_USER_RESOLVERS)
+    return validate_resolvers(specs)
+
+
+def remote_user_identity(value):
+    """
+    The Identity for a REMOTE_USER value.
+
+    Claims are the raw value under 'remote_user', plus every named group of the
+    configured pattern, which must match the whole value. A value the pattern
+    does not describe is refused rather than passed on: the pattern is the
+    deployment saying what a legitimate value looks like.
+    """
+    value = (value or "").strip()
+    if not value:
+        raise IdentityError("The web server in front of this application did not say who you are.")
+    claims = {REMOTE_USER_CLAIM: value}
+    pattern = config.current().remote_user_pattern
+    if pattern is not None:
+        match = pattern.fullmatch(value)
+        if match is None:
+            log.warning("REMOTE_USER %r does not match the configured pattern", value)
+            raise IdentityError(
+                f"The web server signed you in as {value}, which is not in the form "
+                "this application is configured to accept.")
+        claims.update({k: v for k, v in match.groupdict().items() if v is not None})
+    return Identity(provider=REMOTE_USER_PROVIDER, name=value, claims=claims)
 
 
 def validate_resolvers(specs):
@@ -419,7 +482,7 @@ def validate_resolvers(specs):
             raise config.ConfigError(
                 f"unknown identity resolver strategy {strategy!r}; "
                 f"choose from {', '.join(sorted(STRATEGIES))}")
-        for key in {"attribute": ("claim", "attribute"), "template": ("dn",),
+        for key in {"dn": ("claim",), "attribute": ("claim", "attribute"), "template": ("dn",),
                     "python": ("handler",), "command": ("command",)}.get(strategy, ()):
             _require(spec, key, strategy)
         if strategy == "command" and isinstance(spec["command"], str):
@@ -494,7 +557,7 @@ def _describe(spec):
     return strategy
 
 
-def resolve(identity, conn=None):
+def resolve(identity, conn=None, resolvers=None):
     """
     The DN for a provider identity, or raise IdentityError explaining why not.
 
@@ -503,7 +566,9 @@ def resolve(identity, conn=None):
     much harder to reason about.
     """
     branches = search_branches(conn)
-    for spec in configured_resolvers():
+    if resolvers is None:
+        resolvers = configured_resolvers()
+    for spec in resolvers:
         described = _describe(spec)
         request = STRATEGIES[spec["strategy"]](spec, identity)
         if request is None:
@@ -517,7 +582,7 @@ def resolve(identity, conn=None):
 
     where = ", ".join(b["label"] for b in branches)
     raise IdentityError(
-        f"{identity.email or 'That account'} signed in successfully, but no "
+        f"{identity.email or identity.name or 'That account'} signed in successfully, but no "
         f"matching entry was found in {where}, so there is nothing to grant it. "
         "Ask an administrator to add it.")
 

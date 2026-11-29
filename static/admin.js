@@ -290,6 +290,28 @@ function renderResolvers() {
     if (spec.strategy === "misconfigured") row.classList.add("resolver-bad");
     box.appendChild(row);
   });
+
+  const remote = overview.remote_user;
+  if (remote) {
+    box.appendChild(el("p", "admin-sub",
+      "When the web server in front sets REMOTE_USER, it is matched by" +
+      (remote.resolvers.length > 1 ? " these, in order" : "")));
+    if (remote.pattern) {
+      box.appendChild(el("div", "admin-grant-row resolver-row",
+        `<span class="resolver-order">⋯</span>` +
+        `<span class="admin-name">pattern</span>` +
+        `<span class="admin-detail">${esc(remote.pattern)}</span>`));
+    }
+    remote.resolvers.forEach((spec, i) => {
+      const row = el("div", "admin-grant-row resolver-row",
+        `<span class="resolver-order">${i + 1}</span>` +
+        `<span class="admin-name">${esc(spec.strategy)}</span>` +
+        `<span class="admin-detail">${esc(spec.detail)}</span>`);
+      if (spec.strategy === "misconfigured") row.classList.add("resolver-bad");
+      box.appendChild(row);
+    });
+  }
+
   box.appendChild(el("p", "hint",
     "Set in this deployment's configuration, not here."));
 }

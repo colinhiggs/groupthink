@@ -21,9 +21,10 @@ hand or on a schedule.
 
 It supports multiple source and output directories, per-branch and
 per-expression permissions with delegated sub-branches, OAuth2 sign-in
-(Google / Microsoft) with a configurable join between provider identity and
-directory entry, and a mock mode that needs no real LDAP server at all for
-trying it out.
+(Google / Microsoft) or sign-in by a web server in front (`REMOTE_USER`),
+with a configurable join between the signed-in identity and its directory
+entry, and a mock mode that needs no real LDAP server at all for trying it
+out.
 
 ## Documentation
 

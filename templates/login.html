@@ -23,8 +23,22 @@
   <div class="login-error" role="alert">{{ error }}</div>
   {% endif %}
 
+  {% if remote_user %}
+    <p class="login-lead">Sign-in is handled by the web server in front of Groupthink.</p>
+    <p class="login-help">
+      If you've just signed out, you're signed out of Groupthink only. The web
+      server may still know who you are, and will sign you back in when you
+      continue. To sign out completely, sign out of that server or close your browser.
+    </p>
+    <div class="login-providers">
+      <a class="btn login-btn" href="/">Continue</a>
+    </div>
+  {% endif %}
+
   {% if providers %}
+    {% if not remote_user %}
     <p class="login-lead">Sign in to build and publish set expressions.</p>
+    {% endif %}
 
     <div class="login-providers">
       {% for p in providers %}
@@ -53,12 +67,13 @@
       </form>
     </div>
     {% endif %}
-  {% else %}
+  {% elif not remote_user %}
     <p class="login-lead">No sign-in method is configured.</p>
     <p class="login-help">
       Set <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code>, or
       <code>MICROSOFT_CLIENT_ID</code> and <code>MICROSOFT_CLIENT_SECRET</code>, to
-      enable an OAuth provider. For local development set
+      enable an OAuth provider, or <code>GROUPTHINK_REMOTE_USER=1</code> when a web
+      server in front authenticates people. For local development set
       <code>GROUPTHINK_MOCK_LOGIN=1</code>.
     </p>
   {% endif %}

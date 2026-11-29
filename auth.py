@@ -41,8 +41,8 @@ import logging
 import secrets
 
 from authlib.integrations.flask_client import OAuth
-from flask import (Blueprint, current_app, g, redirect, render_template, request,
-                   session, url_for)
+from flask import (Blueprint, current_app, g, jsonify, redirect, render_template,
+                   request, session, url_for)
 
 import config
 import db
@@ -65,6 +65,9 @@ SESSION_PROVIDER = "provider"
 # cookie cannot be withdrawn; the row can, and the cookie only counts while its
 # row exists.
 SESSION_ID = "sid"
+# For a session the web server vouched for: the REMOTE_USER value it vouched
+# with, so a request carrying a different one starts a new session.
+SESSION_REMOTE_USER = "remote_user"
 SESSION_IMPERSONATING = "impersonating_dn"
 
 MOCK_PROVIDER = "mock"
@@ -209,24 +212,107 @@ def _establish_session(dn, email, name, provider):
     log.info("sign-in: %s via %s", dn, provider)
 
 
+def _end_session():
+    """Sign this session out: its row, and with it every copy of the cookie."""
+    sid = session.get(SESSION_ID)
+    if sid:
+        with db.session() as conn:
+            conn.execute("DELETE FROM login_session WHERE id_hash = ?",
+                         (_hash_session_id(sid),))
+    session.clear()
+    g.signed_in = False
+
+
+# ---------------------------------------------------------------------------
+# Sign-in by the web server in front (REMOTE_USER)
+# ---------------------------------------------------------------------------
+
+def _remote_user_session_value():
+    """The REMOTE_USER this session was started from, or None if it wasn't."""
+    if session.get(SESSION_PROVIDER) != identity_module.REMOTE_USER_PROVIDER:
+        return None
+    return session.get(SESSION_REMOTE_USER)
+
+
+def honour_remote_user():
+    """
+    Make the session agree with the REMOTE_USER the web server set.
+
+    Called before every request when REMOTE_USER sign-in is enabled. Returns
+    None to carry on, or a response refusing the request.
+
+    The web server is authoritative while it says who someone is: a value this
+    session already holds needs nothing, and a new or different one starts a
+    fresh session, replacing whatever was there. When it says nobody, a session
+    it vouched for earlier is ended rather than trusted, because a request
+    without the value came some way the server does not protect.
+
+    REMOTE_USER is read from the WSGI environment, which only the server
+    writes. A client's own "Remote-User" header arrives as HTTP_REMOTE_USER and
+    is never consulted.
+    """
+    if not config.current().remote_user:
+        return None
+    value = (request.environ.get("REMOTE_USER") or "").strip()
+    held = _remote_user_session_value()
+
+    if not value:
+        if held is not None:
+            log.info("sign-out: REMOTE_USER %r is no longer set on this request", held)
+            _end_session()
+        return None
+
+    if held == value and signed_in():
+        return None
+
+    try:
+        match = identity_module.resolve(
+            identity_module.remote_user_identity(value),
+            resolvers=identity_module.configured_remote_user_resolvers())
+    except identity_module.IdentityError as e:
+        log.info("sign-in refused for REMOTE_USER %r: %s", value, e)
+        if session:
+            _end_session()
+        return _refuse_remote_user(str(e))
+
+    display = ldap_client.member_display(match.dn)
+    _establish_session(match.dn, display.get("email", ""), display.get("name") or value,
+                       identity_module.REMOTE_USER_PROVIDER)
+    session[SESSION_REMOTE_USER] = value
+    return None
+
+
+def _refuse_remote_user(message):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": message}), 403
+    return _login_page(error=message, status=403)
+
+
 # ---------------------------------------------------------------------------
 # Sign-in pages
 # ---------------------------------------------------------------------------
 
 @bp.get("/login")
 def login():
+    return _login_page(error=request.args.get("error"))
+
+
+def _login_page(error=None, status=None):
     cfg = config.current()
     providers = [
         {"name": n, "label": cfg.oauth[n]["label"] if n in cfg.oauth else "Development sign-in"}
         for n in cfg.login_providers
     ]
+    if status is None:
+        status = 200 if (providers or cfg.remote_user) else 503
     return render_template(
         "login.html",
         providers=providers,
-        error=request.args.get("error"),
+        error=error,
         mock_users=identity_module.list_users() if cfg.mock_login else [],
         mock_enabled=cfg.mock_login,
-    ), (200 if providers else 503)
+        remote_user=cfg.remote_user,
+    ), status
 
 
 @bp.get("/auth/<provider>/start")
@@ -367,15 +453,9 @@ def stop_impersonating():
 @bp.post("/auth/logout")
 def logout():
     who = real_user_dn()
-    sid = session.get(SESSION_ID)
-    if sid:
-        # Ending the row is what signs out every copy of this cookie, not just
-        # the one in this browser.
-        with db.session() as conn:
-            conn.execute("DELETE FROM login_session WHERE id_hash = ?",
-                         (_hash_session_id(sid),))
-    session.clear()
-    g.signed_in = False
+    # Ending the row is what signs out every copy of this cookie, not just the
+    # one in this browser.
+    _end_session()
     if who:
         log.info("sign-out: %s", who)
     return redirect(url_for("auth.login"))

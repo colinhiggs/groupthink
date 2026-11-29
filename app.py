@@ -51,9 +51,10 @@ app.config.update(
 )
 
 if _cfg.secret_key_is_ephemeral:
-    if _cfg.oauth:
+    if _cfg.has_real_sign_in:
         raise SystemExit(
-            f"{config.ENV_SECRET_KEY} must be set when an OAuth provider is configured — "
+            f"{config.ENV_SECRET_KEY} must be set when an OAuth provider or REMOTE_USER "
+            "sign-in is configured — "
             "sessions are the authentication boundary, and a key regenerated on every "
             "restart would sign users out and cannot be shared across processes."
         )
@@ -68,6 +69,11 @@ try:
     identity.configured_resolvers()
 except config.ConfigError as _e:
     raise SystemExit(f"{config.ENV_IDENTITY_RESOLVERS}: {_e}")
+if _cfg.remote_user:
+    try:
+        identity.configured_remote_user_resolvers()
+    except config.ConfigError as _e:
+        raise SystemExit(f"{config.ENV_REMOTE_USER_RESOLVERS}: {_e}")
 
 # Endpoints reachable without a session. Everything else requires one.
 PUBLIC_ENDPOINTS = {"auth.login", "auth.start", "auth.callback", "auth.mock_login", "static"}
@@ -123,6 +129,20 @@ def current_principal():
     impersonating. Authorisation everywhere else is expressed in terms of this.
     """
     return auth.current_principal()
+
+
+# Not consulted on the sign-in and sign-out pages themselves: signing out has to
+# be able to show that it happened, even though the web server will sign the
+# person straight back in on the next request it vouches for.
+REMOTE_USER_EXEMPT = {"auth.login", "auth.logout", "static"}
+
+
+@app.before_request
+def _honour_remote_user():
+    """When a web server in front authenticates people, let it say who this is."""
+    if request.endpoint in REMOTE_USER_EXEMPT:
+        return None
+    return auth.honour_remote_user()
 
 
 @app.before_request
@@ -380,6 +400,7 @@ def api_admin_overview():
                     "identities": identities,
                     "identity_fallback": _identity_fallback(identities),
                     "identity_resolvers": _resolver_summary(),
+                    "remote_user": _remote_user_summary(),
                     "publications": plan, "folders": folders,
                     "unpublished": unpublished,
                     "admin_group": config.current().admin_group})
@@ -410,7 +431,7 @@ def _identity_fallback(identities):
             "mock": ldap_client.USE_MOCK}
 
 
-def _resolver_summary():
+def _resolver_summary(configured=None):
     """
     How this deployment turns a provider identity into a directory entry.
 
@@ -419,13 +440,15 @@ def _resolver_summary():
     in to it.
     """
     try:
-        specs = identity.configured_resolvers()
+        specs = (configured or identity.configured_resolvers)()
     except config.ConfigError as e:
         return [{"strategy": "misconfigured", "detail": str(e)}]
     summary = []
     for spec in specs:
         detail = ""
-        if spec["strategy"] == "email":
+        if spec["strategy"] == "dn":
+            detail = f"the {spec['claim']} claim, taken as a DN"
+        elif spec["strategy"] == "email":
             detail = ", ".join(spec.get("attributes") or identity.DEFAULT_EMAIL_ATTRIBUTES)
         elif spec["strategy"] == "attribute":
             detail = f"{spec['attribute']} = the {spec['claim']} claim"
@@ -437,6 +460,17 @@ def _resolver_summary():
             detail = " ".join(spec["command"])
         summary.append({"strategy": spec["strategy"], "detail": detail})
     return summary
+
+
+def _remote_user_summary():
+    """REMOTE_USER sign-in as configured, or None when it is off."""
+    cfg = config.current()
+    if not cfg.remote_user:
+        return None
+    return {
+        "pattern": cfg.remote_user_pattern.pattern if cfg.remote_user_pattern else None,
+        "resolvers": _resolver_summary(identity.configured_remote_user_resolvers),
+    }
 
 
 def _all_folders(conn):

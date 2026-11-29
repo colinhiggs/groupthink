@@ -33,6 +33,13 @@ account (whichever your administrator has enabled) and matches that to your
 entry in the directory. If neither is available, a development-only mock
 sign-in may be offered instead.
 
+Some organisations put Groupthink behind a web server that signs you in
+itself, for example with your Windows or Kerberos login. Then you're signed
+in automatically, with no Groupthink sign-in page. In that setup, **Sign out**
+signs you out of Groupthink only: the web server still knows who you are, and
+continuing signs you straight back in. To sign out completely, sign out of
+that server or close your browser.
+
 Your directory identity (your **uid**) appears at the top right once signed
 in. Hover or tap it to see the DN you're signed in as and the groups you
 belong to — useful for checking why you can or can't see something.

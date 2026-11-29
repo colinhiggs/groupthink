@@ -9,6 +9,9 @@ one key of a shared config file without having to copy the whole thing.
     GROUPTHINK_ADMIN_GROUP         name/DN of the group that may do everything
     GROUPTHINK_DB                  path to the SQLite database
     GROUPTHINK_IDENTITY_RESOLVERS  how a provider identity becomes a DN (JSON)
+    GROUPTHINK_REMOTE_USER         1 to sign people in from the web server's REMOTE_USER
+    GROUPTHINK_REMOTE_USER_PATTERN regex a REMOTE_USER value must match (optional)
+    GROUPTHINK_REMOTE_USER_RESOLVERS  how a REMOTE_USER value becomes a DN (JSON)
 
 The config file uses the same names without the prefix, lowercased:
 
@@ -40,6 +43,9 @@ ENV_SECRET_KEY = "GROUPTHINK_SECRET_KEY"
 ENV_MOCK_LOGIN = "GROUPTHINK_MOCK_LOGIN"
 ENV_UNSAFE_MOCK_LOGIN = "GROUPTHINK_UNSAFE_MOCK_LOGIN"
 ENV_IDENTITY_RESOLVERS = "GROUPTHINK_IDENTITY_RESOLVERS"
+ENV_REMOTE_USER = "GROUPTHINK_REMOTE_USER"
+ENV_REMOTE_USER_PATTERN = "GROUPTHINK_REMOTE_USER_PATTERN"
+ENV_REMOTE_USER_RESOLVERS = "GROUPTHINK_REMOTE_USER_RESOLVERS"
 
 DEFAULT_ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 DEFAULT_DATABASE = "groupthink.db"
@@ -294,6 +300,20 @@ class Config:
     # Empty means the default, matching the verified email address.
     identity_resolvers: tuple
 
+    # Signing in from the REMOTE_USER a fronting web server sets once it has
+    # authenticated someone. The pattern, if any, must match the whole value,
+    # and its named groups become claims; the resolvers then turn those claims
+    # into a DN exactly as they do for an OAuth provider. Empty resolvers means
+    # the default, treating the value as a DN. See identity.remote_user_identity.
+    remote_user: bool = False
+    remote_user_pattern: object = None      # a compiled re.Pattern, or None
+    remote_user_resolvers: tuple = ()
+
+    @property
+    def has_real_sign_in(self):
+        """Whether anything other than mock login can sign people in."""
+        return bool(self.oauth) or self.remote_user
+
     @property
     def admin_group_key(self):
         """The admin group folded for comparison against a principal's groups."""
@@ -354,12 +374,14 @@ def load(env=None):
         secret_key = secrets.token_urlsafe(48)
 
     oauth = _resolve_oauth(env)
+    remote_user = str(pick(ENV_REMOTE_USER, "remote_user", "0")).lower() not in ("0", "false", "no")
+    remote_user_pattern = _resolve_remote_user_pattern(env, file_values)
 
     # Mock login defaults on only against the mock directory with no real
-    # provider configured — the evaluation setup, where there is nothing else
+    # sign-in configured — the evaluation setup, where there is nothing else
     # to sign in with.
     mock_directory = env.get("LDAP_MOCK", "1") != "0"
-    mock_default = "1" if mock_directory and not oauth else "0"
+    mock_default = "1" if mock_directory and not (oauth or remote_user) else "0"
     mock_login = str(pick(ENV_MOCK_LOGIN, "mock_login", mock_default)).lower() not in ("0", "false", "no")
 
     # Anywhere else it is a complete bypass of authentication on a deployment
@@ -367,9 +389,10 @@ def load(env=None):
     # variable is set as well. That variable is read from the environment only:
     # a config file gets copied between deployments, and this must not travel
     # with it.
-    if mock_login and (not mock_directory or oauth):
+    if mock_login and (not mock_directory or oauth or remote_user):
         if env.get(ENV_UNSAFE_MOCK_LOGIN) != UNSAFE_MOCK_LOGIN_CONSENT:
-            why = "a real directory (LDAP_MOCK=0)" if not mock_directory else "an OAuth provider"
+            why = ("a real directory (LDAP_MOCK=0)" if not mock_directory
+                   else "an OAuth provider" if oauth else "REMOTE_USER sign-in")
             raise ConfigError(
                 f"mock login is enabled alongside {why}. It lets anyone sign in as "
                 f"anyone, so this is refused unless {ENV_UNSAFE_MOCK_LOGIN} is also "
@@ -384,10 +407,26 @@ def load(env=None):
         mock_login=mock_login,
         oauth=oauth,
         identity_resolvers=_resolve_identity_resolvers(env, file_values),
+        remote_user=remote_user,
+        remote_user_pattern=remote_user_pattern,
+        remote_user_resolvers=_resolve_identity_resolvers(
+            env, file_values, ENV_REMOTE_USER_RESOLVERS, "remote_user_resolvers"),
     )
 
 
-def _resolve_identity_resolvers(env, file_values):
+def _resolve_remote_user_pattern(env, file_values):
+    """The optional REMOTE_USER pattern, compiled so a typo fails at startup."""
+    raw = env.get(ENV_REMOTE_USER_PATTERN) or file_values.get("remote_user_pattern")
+    if not raw:
+        return None
+    try:
+        return re.compile(str(raw))
+    except re.error as e:
+        raise ConfigError(f"remote_user_pattern is not a valid regular expression: {e}") from e
+
+
+def _resolve_identity_resolvers(env, file_values, env_key=ENV_IDENTITY_RESOLVERS,
+                                file_key="identity_resolvers"):
     """
     The identity resolver list, as data. What each entry *means* is identity.py's
     business; all that happens here is reading it from wherever it was written.
@@ -397,9 +436,9 @@ def _resolve_identity_resolvers(env, file_values):
     case — one line in a config file — the awkward one. A bare strategy name is
     accepted for the simplest case, so GROUPTHINK_IDENTITY_RESOLVERS=email works.
     """
-    raw = env.get(ENV_IDENTITY_RESOLVERS)
+    raw = env.get(env_key)
     if raw is None or raw == "":
-        value = file_values.get("identity_resolvers")
+        value = file_values.get(file_key)
         return tuple(value) if isinstance(value, list) else ()
 
     text = raw.strip()
@@ -408,7 +447,7 @@ def _resolve_identity_resolvers(env, file_values):
     try:
         value = json.loads(text)
     except json.JSONDecodeError as e:
-        raise ConfigError(f"{ENV_IDENTITY_RESOLVERS} is not valid JSON: {e}") from e
+        raise ConfigError(f"{env_key} is not valid JSON: {e}") from e
     return tuple(value) if isinstance(value, list) else (value,)
 
 

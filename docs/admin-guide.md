@@ -77,12 +77,14 @@ detail further down:
    branch** on the admin page (or via the API) — this is what previously came
    from environment variables alone; those variables still work as a
    fallback (see [Identity](#identity-how-sign-in-becomes-a-directory-dn)).
-2. **Configure at least one OAuth2 provider.** This is the only real sign-in
-   mechanism. (Mock login can be forced on for a closed pilot, but only with
-   an explicit unsafe override — see
+2. **Configure a real sign-in method**: at least one OAuth2 provider, or
+   [REMOTE_USER sign-in](#sign-in-by-a-web-server-in-front-remote_user)
+   when a web server in front authenticates people. (Mock login can be forced
+   on for a closed pilot, but only with an explicit unsafe override — see
    [Mock login outside evaluation](#mock-login-outside-evaluation).)
 3. **Set a persistent secret key.** The application refuses to start with an
-   OAuth provider configured and no `GROUPTHINK_SECRET_KEY` — a random key
+   OAuth provider or REMOTE_USER sign-in configured and no
+   `GROUPTHINK_SECRET_KEY` — a random key
    would invalidate every session on restart and can't be shared across
    multiple worker processes, and sessions are the entire authentication
    boundary.
@@ -147,6 +149,9 @@ prefix:
 | `GROUPTHINK_MOCK_LOGIN` | `mock_login` | on if `LDAP_MOCK=1` and no OAuth provider is configured, off otherwise | Whether the dev-only mock sign-in is offered. Turning it on in any other situation also needs `GROUPTHINK_UNSAFE_MOCK_LOGIN`. |
 | `GROUPTHINK_UNSAFE_MOCK_LOGIN` | — (environment only) | none | Must be exactly `anyone-can-sign-in-as-anyone` for mock login to be allowed against a real directory or alongside an OAuth provider. See [Mock login outside evaluation](#mock-login-outside-evaluation). |
 | `GROUPTHINK_IDENTITY_RESOLVERS` | `identity_resolvers` | `[{"strategy": "email"}]` | How a signed-in provider identity is matched to a directory entry. See [Identity](#identity-how-sign-in-becomes-a-directory-dn). |
+| `GROUPTHINK_REMOTE_USER` | `remote_user` | off | Set to `1` to sign people in from the `REMOTE_USER` a web server in front sets. See [REMOTE_USER sign-in](#sign-in-by-a-web-server-in-front-remote_user). |
+| `GROUPTHINK_REMOTE_USER_PATTERN` | `remote_user_pattern` | none | A regular expression the whole `REMOTE_USER` value must match. Its named groups become claims for the resolvers below. |
+| `GROUPTHINK_REMOTE_USER_RESOLVERS` | `remote_user_resolvers` | `[{"strategy": "dn", "claim": "remote_user"}]` | How a `REMOTE_USER` value is matched to a directory entry. The default takes the value as a DN. |
 | `GROUPTHINK_SECURE_COOKIES` | — | on | Set to `0` to allow the session cookie over plain HTTP (development only) |
 
 The admin group and the identity resolvers are deliberately **not** stored
@@ -344,6 +349,7 @@ start rather than a mystery for the first person who tries to sign in.
 
 | Strategy | Settings | What it does |
 |---|---|---|
+| `dn` | `claim` | Takes one claim as a DN as it stands. The default for [REMOTE_USER sign-in](#sign-in-by-a-web-server-in-front-remote_user). The entry still has to exist in an identity branch. |
 | `email` (default) | `attributes` (optional list) | Matches the verified email against `mail` / `userPrincipalName` |
 | `attribute` | `claim`, `attribute` | Matches one OAuth claim against one directory attribute — a stronger join than email, since people's addresses change but an object id usually doesn't |
 | `template` | `dn` | Builds a DN directly from claims, e.g. `"uid={email_local},ou=people,dc=example,dc=com"`. Placeholders: `{email}`, `{email_local}`, `{email_domain}`, `{provider}`, `{name}`, `{claims[somekey]}`. Every substituted value is RDN-escaped. The built DN still has to exist in a real identity branch — a template is a shortcut for the search, not a way around the check. |
@@ -413,6 +419,96 @@ So the worst a buggy or malicious resolver can do is match the wrong person
 inside a directory an administrator already trusts to say who people are —
 never invent an identity, and never reach outside the branches you've
 registered.
+
+### Sign-in by a web server in front (REMOTE_USER)
+
+If Groupthink runs behind a web server that already authenticates people,
+such as Apache with Kerberos, SAML or client certificates, it can accept the
+server's word for who someone is. Set `GROUPTHINK_REMOTE_USER=1`, and when
+the server sets `REMOTE_USER` on a request, that person is signed in.
+
+**Turning the value into a person.** It goes through the same machinery as
+an OAuth sign-in, so the same two rules hold. The directory gives the
+answer, and the answer must be a person in an identity branch.
+
+1. If `remote_user_pattern` is set, the whole value must match it, or the
+   sign-in is refused. Its named groups become claims, alongside
+   `remote_user`, which always holds the raw value.
+2. `remote_user_resolvers` then turns those claims into a directory entry,
+   using the [resolver strategies](#how-to-match-resolvers) above. It's a
+   separate list from `identity_resolvers`, because a server's value and an
+   OAuth provider's claims look nothing alike.
+
+By default there's no pattern and the value is taken as a DN. If your server
+passes something else, transform it:
+
+```json
+{"remote_user": true,
+ "remote_user_pattern": "(?P<user>[^@]+)@EXAMPLE\\.COM",
+ "remote_user_resolvers": [
+   {"strategy": "attribute", "claim": "user", "attribute": "uid"}
+ ]}
+```
+
+That takes a Kerberos principal like `jdoe@EXAMPLE.COM`, refuses any other
+realm, and looks up the entry whose `uid` is `jdoe`. For a down-level logon
+name like `EXAMPLE\jdoe`, use the regular expression `EXAMPLE\\(?P<user>.+)`
+(written `"EXAMPLE\\\\(?P<user>.+)"` in JSON) with an `attribute` resolver on
+`sAMAccountName`. A `template` resolver works
+when the DN can be built directly, and `python` or `command` handle anything
+else.
+
+**How sessions follow the server.**
+
+- While the server sets `REMOTE_USER`, it decides who the request is. A new
+  or different value starts a fresh session, replacing any other sign-in.
+- If a request arrives without the value, a session the server started is
+  ended rather than trusted. A request without it came some way the server
+  doesn't protect.
+- **Sign out** signs out of Groupthink only. The server still knows who the
+  person is, so continuing signs them straight back in. The sign-in page
+  explains this.
+
+**Deploying it safely.**
+
+- `REMOTE_USER` is read from the WSGI environment, which only the server
+  writes. A client sending its own `Remote-User` header is ignored. Make sure
+  your WSGI server doesn't set `REMOTE_USER` itself from anything a client
+  sends.
+- The app has to run inside the server that authenticates, for example
+  Apache with `mod_wsgi`. A `REMOTE_USER` set in Apache doesn't cross a
+  reverse proxy to a separate application server.
+- Protect every path. A path the server doesn't protect gets no
+  `REMOTE_USER`, and the application treats that request as signed out.
+- A persistent `GROUPTHINK_SECRET_KEY` is required, and mock login is off
+  by default, as with an OAuth provider.
+
+A minimal Apache and `mod_wsgi` setup:
+
+```apache
+WSGIDaemonProcess groupthink python-home=/srv/groupthink/.venv python-path=/srv/groupthink
+WSGIProcessGroup groupthink
+WSGIScriptAlias / /srv/groupthink/groupthink.wsgi
+
+<Location />
+    AuthType GSSAPI
+    AuthName "Groupthink"
+    Require valid-user
+</Location>
+```
+
+```python
+# /srv/groupthink/groupthink.wsgi
+import os
+# mod_wsgi does not copy Apache's SetEnv into os.environ, so set the
+# configuration here, or point GROUPTHINK_CONFIG at a file.
+os.environ.setdefault("GROUPTHINK_CONFIG", "/etc/groupthink/config.json")
+from app import app as application
+```
+
+Secrets such as `GROUPTHINK_SECRET_KEY` and bind passwords are read from the
+environment only, so set them in the `.wsgi` file from somewhere only the
+application can read, or in the daemon process's own environment.
 
 ## Permissions and the admin group
 
