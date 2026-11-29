@@ -11,6 +11,7 @@ Run with:  python -m unittest test_publish_apply -v
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 os.environ.setdefault("LDAP_MOCK", "1")
 
@@ -30,6 +31,7 @@ MANAGERS = f"cn=managers,{GROUPS_BASE}"
 ONCALL = f"cn=on-call,{GROUPS_BASE}"
 BASE = "ou=groupthink,dc=example,dc=com"
 ALICE = "uid=alice,ou=people,dc=example,dc=com"
+BOB = "uid=bob,ou=people,dc=example,dc=com"
 
 
 def group(dn, name="g"):
@@ -432,6 +434,99 @@ class TestFailuresAreContained(Base):
             run = store.last_run(self.conn, r["location_id"])
             self.assertEqual(run["state"], store.FAILED)
             self.assertIsNone(store.active_run(self.conn, r["location_id"]))
+
+
+class TestFailuresBeforeWritingAreRecorded(Base):
+    """
+    A run that fails while planning — before it writes anything — is still a
+    run: it belongs in the history and counts towards the backoff.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.area = self.folder("area")
+        store.grant_expression_access(self.conn, self.admin, ONCALL, self.area, "write")
+        src = store.list_source_branches(self.conn)[0]["id"]
+        self.grant = store.grant_source_read(self.conn, self.admin, ONCALL, src)
+        bob = store.Principal.create(BOB, [ONCALL])
+        store.create_expression(self.conn, bob, "team", group(ENG), parent_id=self.area)
+        self.conn.commit()
+        self.loc = self.location(self.area)
+
+    def revoke_bobs_access(self):
+        store.revoke_permission(self.conn, self.admin, self.grant)
+        self.conn.commit()
+
+    def test_an_expression_that_cannot_be_evaluated_is_a_failed_run(self):
+        self.revoke_bobs_access()
+        r = self.only(self.apply())
+        self.assertFalse(r["applied"])
+        self.assertIsNotNone(r["run_id"])
+        run = store.last_run(self.conn, self.loc)
+        self.assertEqual(run["state"], store.FAILED)
+        self.assertIn("'team'", run["error"])
+        self.assertIsNone(store.active_run(self.conn, self.loc))
+        self.assertEqual(self.target(), {}, "nothing is written when planning fails")
+
+    def test_an_unreadable_target_is_a_failed_run(self):
+        class Unreachable:
+            def __getattr__(self, name):
+                return getattr(ldap_client, name)
+
+            def read_output_subtree(self, base_dn, server=None):
+                raise RuntimeError("connection refused")
+
+        publish.apply(self.conn, ldap=Unreachable())
+        self.conn.commit()
+        run = store.last_run(self.conn, self.loc)
+        self.assertEqual(run["state"], store.FAILED)
+        self.assertIn("connection refused", run["error"])
+
+    def test_it_counts_towards_the_backoff(self):
+        self.revoke_bobs_access()
+        self.apply()
+        self.apply()
+        self.assertEqual(store.consecutive_failures(self.conn, self.loc), 2)
+
+    def test_the_counts_are_zero(self):
+        self.revoke_bobs_access()
+        r = self.only(self.apply())
+        self.assertEqual(r["counts"], {"created": 0, "updated": 0, "deleted": 0})
+        run = store.last_run(self.conn, self.loc)
+        self.assertEqual((run["created"], run["updated"], run["deleted"]), (0, 0, 0))
+
+    def test_a_location_held_elsewhere_is_still_skipped_not_recorded(self):
+        self.revoke_bobs_access()
+        other = db.connect(self.path)
+        self.addCleanup(other.close)
+        store.acquire_lease(other, self.loc, "someone-else")
+        other.commit()
+
+        r = self.only(self.apply())
+        self.assertIn("someone-else", r["skipped"])
+        history = store.run_history(self.conn, self.loc)
+        self.assertEqual([h["worker_id"] for h in history], ["someone-else"])
+
+    def test_a_dry_run_records_nothing(self):
+        self.revoke_bobs_access()
+        publish.preview(self.conn)
+        self.assertEqual(store.run_history(self.conn, self.loc), [])
+
+    def test_a_failure_while_building_the_plan_does_not_leave_the_run_running(self):
+        real = publish.desired_entries
+        calls = []
+
+        def second_call_fails(*args, **kwargs):
+            calls.append(1)
+            if len(calls) > 1:
+                raise RuntimeError("plan changed under us")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(publish, "desired_entries", side_effect=second_call_fails):
+            r = self.only(self.apply())
+        self.assertIn("plan changed under us", r["error"])
+        self.assertEqual(store.last_run(self.conn, self.loc)["state"], store.FAILED)
+        self.assertIsNone(store.active_run(self.conn, self.loc))
 
 
 class TestThroughTheApi(unittest.TestCase):

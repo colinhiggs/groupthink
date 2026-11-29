@@ -383,10 +383,14 @@ def apply_location(conn, location, plan_entry, evaluator, ldap=ldap_client,
     report["applied"] = False
     report["run_id"] = None
     report["skipped"] = None
+    report["counts"] = {"created": 0, "updated": 0, "deleted": 0}
 
-    if report["error"]:
-        return report
-
+    # The lease comes before the check for an error in the plan, so a run that
+    # fails at that stage — an expression that cannot be evaluated, a target
+    # that cannot be read — is recorded like any other failure. It then shows
+    # in the run history and counts towards the backoff in store.schedule_state;
+    # returning early instead would leave the history looking as if nothing had
+    # been attempted, and retry an unreachable target on every tick.
     run = store.acquire_lease(conn, location["id"], worker_id, seconds=LEASE_SECONDS)
     conn.commit()
     if run is None:
@@ -397,17 +401,26 @@ def apply_location(conn, location, plan_entry, evaluator, ldap=ldap_client,
         return report
     report["run_id"] = run["id"]
 
+    if report["error"]:
+        store.complete_run(conn, run["id"], worker_id, error=report["error"])
+        conn.commit()
+        return report
+
     server = _server_dict(store.get_server(conn, location["server_id"]),
                           store.output_connection(conn, location["id"]))
     base_dn = location["base_dn"]
     skip = report["skipped_subtrees"]
-    # Once, not once per entry: the evaluator is cached, but rebuilding the
-    # whole map for every DN would still be quadratic in the size of the tree.
-    desired = desired_entries(conn, plan_entry, base_dn, evaluator, skip)
-    done = {"created": 0, "updated": 0, "deleted": 0}
+    done = report["counts"]
     error = None
 
+    # Everything from here is inside the try, so whatever fails, the run is
+    # completed and the lease released rather than left "running" until it
+    # expires.
     try:
+        # Once, not once per entry: the evaluator is cached, but rebuilding the
+        # whole map for every DN would still be quadratic in the size of the tree.
+        desired = desired_entries(conn, plan_entry, base_dn, evaluator, skip)
+
         if not allow_bulk_delete:
             _check_delete_guard(report, max_deletes)
 
@@ -476,7 +489,6 @@ def apply_location(conn, location, plan_entry, evaluator, ldap=ldap_client,
         error = str(e)
 
     report["error"] = report["error"] or error
-    report["counts"] = done
     store.complete_run(conn, run["id"], worker_id,
                        created=done["created"], updated=done["updated"],
                        deleted=done["deleted"], error=error)

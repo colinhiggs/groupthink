@@ -235,8 +235,8 @@ was removed or they've left the organisation, the expression stops
 publishing, and so does anything that references it. In fact the whole
 output location it publishes to stops being updated until it's fixed:
 nothing there is changed or removed, but nothing is written either. An
-administrator sees an error naming the expression and the person when they
-preview or run publishing.
+administrator sees an error naming the expression and the person in that
+location's run history, and when they preview or run publishing.
 
 To get it publishing again, someone who can read all of its source groups
 opens it with **edit** and saves it. Renaming it isn't enough: only saving

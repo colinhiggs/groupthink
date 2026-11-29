@@ -531,7 +531,8 @@ for that tick rather than queued.
   This is the owner for expressions saved before that was recorded. If
   they can no longer read one of its source groups, because a grant was
   revoked or they left the directory, that location's run fails and the
-  error names the expression and the person. Anything that references the
+  error names the expression and the person. It's recorded in the run
+  history and counts towards the backoff, like any other failure. Anything that references the
   expression is stopped too. Someone who can read its sources needs to save
   it again.
 
