@@ -38,10 +38,16 @@ ENV_ADMIN_GROUP = "GROUPTHINK_ADMIN_GROUP"
 ENV_DATABASE = "GROUPTHINK_DB"
 ENV_SECRET_KEY = "GROUPTHINK_SECRET_KEY"
 ENV_MOCK_LOGIN = "GROUPTHINK_MOCK_LOGIN"
+ENV_UNSAFE_MOCK_LOGIN = "GROUPTHINK_UNSAFE_MOCK_LOGIN"
 ENV_IDENTITY_RESOLVERS = "GROUPTHINK_IDENTITY_RESOLVERS"
 
 DEFAULT_ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 DEFAULT_DATABASE = "groupthink.db"
+
+# The exact value ENV_UNSAFE_MOCK_LOGIN must hold before mock login is allowed
+# alongside a real directory or a real provider. Awkward on purpose: it should
+# be impossible to set by accident or by copying "1" from a neighbouring line.
+UNSAFE_MOCK_LOGIN_CONSENT = "anyone-can-sign-in-as-anyone"
 
 # OAuth2 / OpenID Connect providers.
 #
@@ -195,10 +201,28 @@ def load(env=None):
         # configured — sessions are the whole authentication boundary.
         secret_key = secrets.token_urlsafe(48)
 
-    # Mock login defaults on only against the mock directory. A deployment
-    # pointed at a real server must ask for it explicitly.
-    mock_default = "1" if env.get("LDAP_MOCK", "1") != "0" else "0"
+    oauth = _resolve_oauth(env)
+
+    # Mock login defaults on only against the mock directory with no real
+    # provider configured — the evaluation setup, where there is nothing else
+    # to sign in with.
+    mock_directory = env.get("LDAP_MOCK", "1") != "0"
+    mock_default = "1" if mock_directory and not oauth else "0"
     mock_login = str(pick(ENV_MOCK_LOGIN, "mock_login", mock_default)).lower() not in ("0", "false", "no")
+
+    # Anywhere else it is a complete bypass of authentication on a deployment
+    # that looks real, so asking for it is refused unless the separate consent
+    # variable is set as well. That variable is read from the environment only:
+    # a config file gets copied between deployments, and this must not travel
+    # with it.
+    if mock_login and (not mock_directory or oauth):
+        if env.get(ENV_UNSAFE_MOCK_LOGIN) != UNSAFE_MOCK_LOGIN_CONSENT:
+            why = "a real directory (LDAP_MOCK=0)" if not mock_directory else "an OAuth provider"
+            raise ConfigError(
+                f"mock login is enabled alongside {why}. It lets anyone sign in as "
+                f"anyone, so this is refused unless {ENV_UNSAFE_MOCK_LOGIN} is also "
+                f"set to {UNSAFE_MOCK_LOGIN_CONSENT!r}."
+            )
 
     return Config(
         admin_group=str(admin_group).strip(),
@@ -206,7 +230,7 @@ def load(env=None):
         secret_key=secret_key,
         secret_key_is_ephemeral=ephemeral,
         mock_login=mock_login,
-        oauth=_resolve_oauth(env),
+        oauth=oauth,
         identity_resolvers=_resolve_identity_resolvers(env, file_values),
     )
 

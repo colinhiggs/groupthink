@@ -265,6 +265,45 @@ class TestConfig(unittest.TestCase):
         self.assertFalse(config.load({"LDAP_MOCK": "0"}).mock_login)
         self.assertTrue(config.load({"LDAP_MOCK": "1"}).mock_login)
 
+    def test_mock_login_defaults_off_when_a_provider_is_configured(self):
+        cfg = config.load({"LDAP_MOCK": "1", "GOOGLE_CLIENT_ID": "id",
+                           "GOOGLE_CLIENT_SECRET": "secret"})
+        self.assertFalse(cfg.mock_login)
+
+    def test_mock_login_against_a_real_directory_is_refused(self):
+        with self.assertRaises(config.ConfigError):
+            config.load({"LDAP_MOCK": "0", "GROUPTHINK_MOCK_LOGIN": "1"})
+
+    def test_mock_login_alongside_a_provider_is_refused(self):
+        with self.assertRaises(config.ConfigError):
+            config.load({"LDAP_MOCK": "1", "GROUPTHINK_MOCK_LOGIN": "1",
+                         "GOOGLE_CLIENT_ID": "id", "GOOGLE_CLIENT_SECRET": "secret"})
+
+    def test_mock_login_from_the_config_file_is_refused_too(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"mock_login": True}, fh)
+            with self.assertRaises(config.ConfigError):
+                config.load({config.ENV_CONFIG_FILE: path, "LDAP_MOCK": "0"})
+
+    def test_unsafe_mock_login_needs_the_exact_consent_value(self):
+        env = {"LDAP_MOCK": "0", "GROUPTHINK_MOCK_LOGIN": "1"}
+        for wrong in ("1", "true", "yes"):
+            with self.assertRaises(config.ConfigError):
+                config.load({**env, config.ENV_UNSAFE_MOCK_LOGIN: wrong})
+        cfg = config.load({**env, config.ENV_UNSAFE_MOCK_LOGIN: config.UNSAFE_MOCK_LOGIN_CONSENT})
+        self.assertTrue(cfg.mock_login)
+
+    def test_unsafe_consent_is_not_read_from_the_config_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"mock_login": True,
+                           "unsafe_mock_login": config.UNSAFE_MOCK_LOGIN_CONSENT}, fh)
+            with self.assertRaises(config.ConfigError):
+                config.load({config.ENV_CONFIG_FILE: path, "LDAP_MOCK": "0"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,10 @@ SET_TREE_LABEL = "Published sets"
 
 app = Flask(__name__)
 
-_cfg = config.current()
+try:
+    _cfg = config.current()
+except config.ConfigError as _e:
+    raise SystemExit(f"Configuration error: {_e}")
 app.secret_key = _cfg.secret_key
 # Secure cookies are TLS-only. Getting this wrong fails silently in both
 # directions — on in plain http and the session cookie never comes back, off

@@ -57,9 +57,12 @@ expressions from immediately.
 
 Because no OAuth provider is configured, the sign-in page offers **mock
 login**: pick any of the ten seeded people and sign in as them, no
-credentials required. This bypass is automatic in mock mode and is refused
-outright against a real directory unless you explicitly turn it on (see
-`GROUPTHINK_MOCK_LOGIN` below) — never do that in production.
+credentials required. This bypass is on by default only in mock mode with
+no OAuth provider configured. Asking for it anywhere else — against a real
+directory, or alongside a real provider — makes the application refuse to
+start, unless `GROUPTHINK_UNSAFE_MOCK_LOGIN` is also set (see
+[Mock login outside evaluation](#mock-login-outside-evaluation) below).
+Never do that in production.
 
 The seeded admin group is `cn=groupthink-admins,ou=groups,dc=example,dc=com`;
 Alice, Dev Patel, and a few others are members of it in the mock data, so
@@ -74,8 +77,10 @@ detail further down:
    branch** on the admin page (or via the API) — this is what previously came
    from environment variables alone; those variables still work as a
    fallback (see [Identity](#identity-how-sign-in-becomes-a-directory-dn)).
-2. **Configure at least one OAuth2 provider**, or run with mock login
-   deliberately enabled for a closed pilot.
+2. **Configure at least one OAuth2 provider.** This is the only real sign-in
+   mechanism. (Mock login can be forced on for a closed pilot, but only with
+   an explicit unsafe override — see
+   [Mock login outside evaluation](#mock-login-outside-evaluation).)
 3. **Set a persistent secret key.** The application refuses to start with an
    OAuth provider configured and no `GROUPTHINK_SECRET_KEY` — a random key
    would invalidate every session on restart and can't be shared across
@@ -125,7 +130,8 @@ prefix:
 | `GROUPTHINK_ADMIN_GROUP` | `admin_group` | `cn=groupthink-admins,ou=groups,dc=example,dc=com` | The one group with blanket authority. See [Permissions](#permissions-and-the-admin-group). |
 | `GROUPTHINK_DB` | `database` | `groupthink.db` | Path to the application's own SQLite database |
 | `GROUPTHINK_SECRET_KEY` | `secret_key` | none (random if unset) | Flask session signing key. **Required** once any OAuth provider is configured. |
-| `GROUPTHINK_MOCK_LOGIN` | `mock_login` | on if `LDAP_MOCK=1`, off otherwise | Whether the dev-only mock sign-in is offered |
+| `GROUPTHINK_MOCK_LOGIN` | `mock_login` | on if `LDAP_MOCK=1` and no OAuth provider is configured, off otherwise | Whether the dev-only mock sign-in is offered. Turning it on in any other situation also needs `GROUPTHINK_UNSAFE_MOCK_LOGIN`. |
+| `GROUPTHINK_UNSAFE_MOCK_LOGIN` | — (environment only) | none | Must be exactly `anyone-can-sign-in-as-anyone` for mock login to be allowed against a real directory or alongside an OAuth provider. See [Mock login outside evaluation](#mock-login-outside-evaluation). |
 | `GROUPTHINK_IDENTITY_RESOLVERS` | `identity_resolvers` | `[{"strategy": "email"}]` | How a signed-in provider identity is matched to a directory entry. See [Identity](#identity-how-sign-in-becomes-a-directory-dn). |
 | `GROUPTHINK_SECURE_COOKIES` | — | on | Set to `0` to allow the session cookie over plain HTTP (development only) |
 
@@ -136,6 +142,26 @@ application — the admin group grants blanket authority, and the resolvers
 decide who can sign in as whom — so both live in the deployment's own
 configuration, subject to whatever review that gets, rather than in a table
 the application itself could rewrite.
+
+### Mock login outside evaluation
+
+Mock login lets anyone who can reach the sign-in page act as any directory
+user, admins included. So if it's enabled (`GROUPTHINK_MOCK_LOGIN` /
+`mock_login`) when `LDAP_MOCK=0` or an OAuth provider is configured, the
+application **refuses to start** with a configuration error. That covers
+`publish_worker` too, since it reads the same configuration.
+
+If you really mean it, for a closed pilot on an isolated network for
+example, also set:
+
+```bash
+export GROUPTHINK_UNSAFE_MOCK_LOGIN=anyone-can-sign-in-as-anyone
+```
+
+The value has to match exactly, so it can't be turned on by setting `1` out
+of habit. It's read from the environment only and never from the config
+file, because config files get copied between deployments and this override
+must not go with them.
 
 ### LDAP connection variables
 
