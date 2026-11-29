@@ -580,11 +580,35 @@ def groups_for(dn, conn=None):
 
     server = branch["server"]
     groups = ldap_client.groups_for_user(dn, server)
-    if groups:
-        return groups
-    # No memberOf: fall back to searching the source branches on that same
-    # server, which is where this deployment's groups are known to live.
-    for source in store.list_source_branches(conn):
-        if source["server_id"] == (server or {}).get("id"):
-            groups |= ldap_client.groups_for_user(dn, server, source["base_dn"])
-    return groups
+    if not groups:
+        # No memberOf: fall back to searching the source branches on that same
+        # server, which is where this deployment's groups are known to live.
+        for source in store.list_source_branches(conn):
+            if source["server_id"] == (server or {}).get("id"):
+                groups |= ldap_client.groups_for_user(dn, server, source["base_dn"])
+    return _memberships_server_may_assert(conn, dn, server, groups)
+
+
+def _memberships_server_may_assert(conn, dn, server, groups):
+    """
+    Keep only the group memberships this server has standing to report.
+
+    A directory's memberOf is just strings it hands back, so without this any
+    directory a user signs in from could claim membership of any group — the
+    admin group included — whatever directory that group really lives in. A
+    group counts when it lies inside a branch registered on this same server
+    (see store.namespace_claims). One lying inside no registered branch counts
+    only while this is the sole directory people sign in from, because then
+    there is no other directory it could be confused with.
+    """
+    server_id = (server or {}).get("id")
+    identity_servers = {b["server"]["id"] for b in search_branches(conn) if b["server"]}
+    kept = set()
+    for group in groups:
+        owners = store.namespace_servers(conn, group)
+        if server_id in owners or (not owners and identity_servers == {server_id}):
+            kept.add(group)
+        else:
+            log.warning("ignoring membership of %s for %s: server %s does not hold that group",
+                        group, dn, (server or {}).get("name", server_id))
+    return kept

@@ -124,7 +124,7 @@ class TestServers(Base):
         self.assertEqual([s["name"] for s in self.overview()["servers"]], ["mock"])
 
     def test_add_and_update(self):
-        self.assertEqual(self.add_server(bind_dn="cn=svc", bind_password_env="S2_PW",
+        self.assertEqual(self.add_server(bind_dn="cn=svc", bind_password_env="GROUPTHINK_BIND_S2",
                                          start_tls=True).status_code, 201)
         s = [x for x in self.overview()["servers"] if x["name"] == "s2"][0]
         self.assertEqual(s["bind_dn"], "cn=svc")
@@ -135,19 +135,19 @@ class TestServers(Base):
         self.assertEqual(s["uri"], "ldaps://moved.example.com")
 
     def test_password_presence_is_reported_but_never_the_value(self):
-        os.environ.pop("S2_PW", None)
-        self.add_server(bind_password_env="S2_PW")
+        os.environ.pop("GROUPTHINK_BIND_S2", None)
+        self.add_server(bind_password_env="GROUPTHINK_BIND_S2")
         s = [x for x in self.overview()["servers"] if x["name"] == "s2"][0]
-        self.assertEqual(s["bind_password_env"], "S2_PW")
+        self.assertEqual(s["bind_password_env"], "GROUPTHINK_BIND_S2")
         self.assertFalse(s["bind_password_env_set"])
 
-        os.environ["S2_PW"] = "hunter2"
+        os.environ["GROUPTHINK_BIND_S2"] = "hunter2"
         try:
             s = [x for x in self.overview()["servers"] if x["name"] == "s2"][0]
             self.assertTrue(s["bind_password_env_set"])
             self.assertNotIn("hunter2", self.client.get("/api/admin/overview").get_data(as_text=True))
         finally:
-            os.environ.pop("S2_PW", None)
+            os.environ.pop("GROUPTHINK_BIND_S2", None)
 
     def test_duplicate_name_is_refused(self):
         self.add_server()
@@ -307,7 +307,7 @@ class TestWriteCredentials(Base):
 
     def test_a_location_falls_back_to_the_servers_identity(self):
         self.client.put(f"/api/admin/servers/{self.server_id()}",
-                        json={"bind_dn": "cn=reader", "bind_password_env": "READER_PW"})
+                        json={"bind_dn": "cn=reader", "bind_password_env": "GROUPTHINK_BIND_READER"})
         self.add_location(self.area, "ou=out,dc=example,dc=com")
         loc = self.location()
         self.assertIsNone(loc["bind_dn"])
@@ -316,9 +316,9 @@ class TestWriteCredentials(Base):
 
     def test_a_location_can_name_its_own_writer(self):
         self.client.put(f"/api/admin/servers/{self.server_id()}",
-                        json={"bind_dn": "cn=reader", "bind_password_env": "READER_PW"})
+                        json={"bind_dn": "cn=reader", "bind_password_env": "GROUPTHINK_BIND_READER"})
         self.add_location(self.area, "ou=out,dc=example,dc=com",
-                          bind_dn="cn=writer", bind_password_env="WRITER_PW")
+                          bind_dn="cn=writer", bind_password_env="GROUPTHINK_BIND_WRITER")
         loc = self.location()
         self.assertEqual(loc["writes_as"], "cn=writer")
         self.assertEqual(loc["writes_as_identity"], "location")
@@ -328,7 +328,7 @@ class TestWriteCredentials(Base):
         # not something anyone means.
         import db, store
         self.client.put(f"/api/admin/servers/{self.server_id()}",
-                        json={"bind_dn": "cn=reader", "bind_password_env": "READER_PW"})
+                        json={"bind_dn": "cn=reader", "bind_password_env": "GROUPTHINK_BIND_READER"})
         self.add_location(self.area, "ou=out,dc=example,dc=com", bind_dn="cn=writer")
         conn = db.connect()
         info = store.output_connection(conn, self.location()["id"])
@@ -337,18 +337,18 @@ class TestWriteCredentials(Base):
         self.assertIsNone(info["bind_password_env"], "the server's password must not be inherited")
 
     def test_password_presence_is_reported_but_never_the_value(self):
-        os.environ.pop("WRITER_PW", None)
+        os.environ.pop("GROUPTHINK_BIND_WRITER", None)
         self.add_location(self.area, "ou=out,dc=example,dc=com",
-                          bind_dn="cn=writer", bind_password_env="WRITER_PW")
+                          bind_dn="cn=writer", bind_password_env="GROUPTHINK_BIND_WRITER")
         self.assertFalse(self.location()["bind_password_env_set"])
 
-        os.environ["WRITER_PW"] = "s3cret"
+        os.environ["GROUPTHINK_BIND_WRITER"] = "s3cret"
         try:
             self.assertTrue(self.location()["bind_password_env_set"])
             self.assertNotIn("s3cret",
                              self.client.get("/api/admin/overview").get_data(as_text=True))
         finally:
-            os.environ.pop("WRITER_PW", None)
+            os.environ.pop("GROUPTHINK_BIND_WRITER", None)
 
     def test_the_writer_can_be_changed_and_handed_back(self):
         loc = self.add_location(self.area, "ou=out,dc=example,dc=com",

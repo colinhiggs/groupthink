@@ -247,8 +247,7 @@ def _server_json(row):
         # Whether the named variable is actually set in this process. Reporting
         # the name and its presence — never its value — turns "why can't it
         # bind?" into something answerable from the page.
-        "bind_password_env_set": bool(row["bind_password_env"]
-                                      and os.environ.get(row["bind_password_env"])),
+        "bind_password_env_set": config.bind_password_set(row["bind_password_env"]),
         "start_tls": bool(row["start_tls"]),
     }
 
@@ -270,8 +269,7 @@ def _location_json(conn, loc, server_names):
         # Which credentials would actually be used, and whether they are usable.
         "writes_as": conn_info["bind_dn"],
         "writes_as_identity": conn_info["identity"],
-        "bind_password_env_set": bool(conn_info["bind_password_env"]
-                                      and os.environ.get(conn_info["bind_password_env"])),
+        "bind_password_env_set": config.bind_password_set(conn_info["bind_password_env"]),
         # Nested locations are sub-delegations: a pass over this one skips them.
         "delegated_children": [
             {"id": c["id"], "label": c["label"], "base_dn": c["base_dn"]}

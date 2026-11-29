@@ -35,7 +35,8 @@
     <h2>Directory servers</h2>
     <p class="hint admin-lead">
       Bind passwords are never stored here. Name the environment variable that holds
-      one and the application reads it at connection time.
+      one — it must start with <code>GROUPTHINK_BIND_</code> — and the application
+      reads it at connection time.
     </p>
     <div id="server-list" class="admin-list"><p class="muted">Loading…</p></div>
 
@@ -45,7 +46,7 @@
         <label>Name <input name="name" required placeholder="ldap1"></label>
         <label>URI <input name="uri" required placeholder="ldaps://ldap1.example.com:636"></label>
         <label>Bind DN <input name="bind_dn" placeholder="cn=groupthink,ou=svc,dc=example,dc=com"></label>
-        <label>Password env var <input name="bind_password_env" placeholder="LDAP1_BIND_PASSWORD"></label>
+        <label>Password env var <input name="bind_password_env" placeholder="GROUPTHINK_BIND_LDAP1"></label>
         <label class="admin-check"><input type="checkbox" name="start_tls"> Use StartTLS</label>
         <button class="btn btn-small" type="submit">Add server</button>
       </form>
@@ -131,7 +132,7 @@
         <label>Label <input name="label" required placeholder="Production directory"></label>
         <label>Base DN <input name="base_dn" required placeholder="ou=groupthink,dc=example,dc=com"></label>
         <label>Write as <input name="bind_dn" placeholder="blank to use the server's own identity"></label>
-        <label>Password env var <input name="bind_password_env" placeholder="SETS_WRITE_PASSWORD"></label>
+        <label>Password env var <input name="bind_password_env" placeholder="GROUPTHINK_BIND_SETS_WRITER"></label>
         <label>Publish
           <select name="publish_interval_seconds">
             <option value="">By hand only</option>

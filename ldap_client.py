@@ -268,8 +268,7 @@ MAX_SEARCH_LIMIT = 200
 
 
 def _dn_under(dn, base_dn):
-    d, b = dn.lower().strip(), base_dn.lower().strip()
-    return d == b or d.endswith("," + b)
+    return config.dn_within(dn, base_dn)
 
 
 def _rdn_of(dn):
@@ -285,12 +284,14 @@ def _connection_for(server=None):
     `server` is a plain dict (uri, bind_dn, bind_password_env, start_tls) taken
     from the ldap_server table. The password is read from the environment
     variable the row names — the table stores the name, never the secret.
+    Only an allowed name is read (see config.bind_password), which also covers
+    rows stored before that rule existed: they fail here rather than send
+    whatever variable they name.
     """
     if server is None:
         return _get_real_connection()
 
-    pw_env = server.get("bind_password_env")
-    password = os.environ.get(pw_env) if pw_env else None
+    password = config.bind_password(server.get("bind_password_env"))
     return _open_connection(server["uri"], server.get("bind_dn"), password,
                             start_tls=bool(server.get("start_tls")))
 

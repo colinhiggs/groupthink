@@ -96,7 +96,7 @@ export GROUPTHINK_DB=/var/lib/groupthink/groupthink.db
 export GROUPTHINK_ADMIN_GROUP="cn=groupthink-admins,ou=groups,dc=example,dc=com"
 export GOOGLE_CLIENT_ID=...
 export GOOGLE_CLIENT_SECRET=...
-export LDAP1_BIND_PASSWORD=...   # named by the server you register on the admin page
+export GROUPTHINK_BIND_LDAP1=...  # named by the server you register on the admin page
 
 python app.py
 ```
@@ -229,7 +229,9 @@ what purpose, is stored in its own database and administered on `/admin`
 - **Servers** (`ldap_server`) — a directory connection: URI, optional bind
   DN, and the *name* of an environment variable holding the bind password
   (never the password itself — secrets stay out of the database and its
-  backups).
+  backups). The name must start with `GROUPTHINK_BIND_`, such as
+  `GROUPTHINK_BIND_LDAP1`; see
+  [Bind password variables](#bind-password-variables).
 - **Source branches** (`source_branch`) — a base DN on a server that
   expressions may read groups from. Read access to a source branch is
   granted per-group via [permissions](#permissions-and-the-admin-group).
@@ -250,6 +252,46 @@ what purpose, is stored in its own database and administered on `/admin`
 A folder with two output locations is published to both — that's what
 "mirroring a published set" means here; it's a property of the tree, not a
 separate concept.
+
+### One directory per namespace
+
+Permissions name groups by DN alone, with no server attached. To keep that
+unambiguous, every source and identity branch **claims its subtree for its
+own server**:
+
+- A source or identity branch that overlaps one already registered on a
+  *different* server is refused, whether it contains that branch, sits inside
+  it, or matches it exactly. Overlaps on the same server are fine. Output
+  locations don't claim anything, so mirroring into a second directory with
+  the same layout still works.
+- When someone signs in, the groups their directory reports count only if
+  they lie inside a branch registered on **that same server**. Without this,
+  any directory people sign in from could claim membership of any group,
+  the admin group included. Ignored memberships are logged as warnings.
+- A group that lies inside no registered branch counts only while there is a
+  single directory people sign in from. With several, put the groups used for
+  permissions (the admin group included) inside a source or identity branch on
+  the directory that holds them.
+
+Branches registered before this rule existed aren't re-checked, so if you run
+several directories, check that no two servers' branches overlap.
+
+### Bind password variables
+
+A server's or output location's `bind_password_env` must be named
+`GROUPTHINK_BIND_<SOMETHING>`, in capitals, digits and underscores. Anything
+else is refused when it's saved and never read when connecting.
+
+The reason is that whatever the variable holds is sent as a password to
+whichever server the row points at. An unrestricted name would let an
+administrator point a server at a host they control and have the application
+send it `GROUPTHINK_SECRET_KEY` or an OAuth client secret. Those are secrets
+the admin group deliberately doesn't control, and the secret key would let them
+forge a session as anyone.
+
+If you're upgrading and a row names a variable without the prefix, rename the
+variable in the environment and update the row on the admin page. Until then,
+connections for that row fail with an error naming the problem.
 
 ## Identity: how sign-in becomes a directory DN
 

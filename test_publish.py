@@ -302,23 +302,23 @@ class TestReporting(Base):
         self.expr("eng", group(ENG), parent=self.area)
 
     def test_the_writing_identity_is_reported(self):
-        self.location(self.area, bind_dn="cn=writer", bind_password_env="WRITE_PW")
+        self.location(self.area, bind_dn="cn=writer", bind_password_env="GROUPTHINK_BIND_WRITE")
         r = self.only(self.preview())
         self.assertEqual(r["writes_as"], "cn=writer")
         self.assertEqual(r["writes_as_identity"], "location")
 
     def test_a_missing_password_is_warned_about_before_a_run_fails_on_it(self):
-        os.environ.pop("WRITE_PW", None)
-        self.location(self.area, bind_dn="cn=writer", bind_password_env="WRITE_PW")
+        os.environ.pop("GROUPTHINK_BIND_WRITE", None)
+        self.location(self.area, bind_dn="cn=writer", bind_password_env="GROUPTHINK_BIND_WRITE")
         r = self.only(self.preview())
         self.assertTrue(any("not set" in w for w in r["warnings"]), r["warnings"])
 
-        os.environ["WRITE_PW"] = "x"
+        os.environ["GROUPTHINK_BIND_WRITE"] = "x"
         try:
             r = self.only(self.preview())
             self.assertFalse(any("not set" in w for w in r["warnings"]))
         finally:
-            os.environ.pop("WRITE_PW", None)
+            os.environ.pop("GROUPTHINK_BIND_WRITE", None)
 
     def test_an_unreachable_target_is_reported_per_location_not_fatal(self):
         self.location(self.area, BASE, "Good")

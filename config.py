@@ -128,6 +128,158 @@ def escape_rdn_value(value):
     return "".join(out)
 
 
+# Bind passwords for registered servers and output locations come from
+# environment variables the admin page names. Only names with this prefix may
+# be named: the variable is sent as a password to whatever server the row
+# points at, so an unrestricted name would let an administrator have the
+# application send GROUPTHINK_SECRET_KEY or an OAuth client secret to a host of
+# their choosing — secrets the admin group deliberately does not control.
+BIND_PASSWORD_ENV_PREFIX = "GROUPTHINK_BIND_"
+_BIND_PASSWORD_ENV_RE = re.compile(rf"^{BIND_PASSWORD_ENV_PREFIX}[A-Z0-9_]+$")
+
+
+def check_bind_password_env(name):
+    """Raise ConfigError unless `name` may hold a bind password. Empty is allowed."""
+    if name and not _BIND_PASSWORD_ENV_RE.match(name):
+        raise ConfigError(
+            f"{name} cannot hold a bind password: the variable must be named "
+            f"{BIND_PASSWORD_ENV_PREFIX}<SOMETHING>, in capitals, digits and underscores."
+        )
+
+
+def bind_password(name, env=None):
+    """The bind password held in `name`, or None if no name is given."""
+    if not name:
+        return None
+    check_bind_password_env(name)
+    return (os.environ if env is None else env).get(name)
+
+
+def bind_password_set(name):
+    """Whether `name` is an allowed variable that holds something."""
+    try:
+        return bool(bind_password(name))
+    except ConfigError:
+        return False
+
+
+def _unescape_rdn_value(value):
+    """Undo RFC 4514 escaping, both '\\,' and '\\2c' forms, so they compare equal."""
+    out = bytearray()
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "\\" and i + 1 < len(value):
+            pair = value[i + 1:i + 3]
+            if len(pair) == 2 and all(c in "0123456789abcdefABCDEF" for c in pair):
+                out.append(int(pair, 16))
+                i += 3
+            else:
+                out += value[i + 1].encode("utf-8")
+                i += 2
+            continue
+        out += ch.encode("utf-8")
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def parse_dn(value):
+    """
+    A DN as a tuple of RDNs, most specific first, folded for comparison — or
+    None if it is not a valid DN.
+
+    Each RDN is a frozenset of (attribute, value) pairs, so a multi-valued RDN
+    compares the same in any order. Values are unescaped and lowercased.
+    Unlike normalize_identifier this understands escaping: in
+    'cn=x\\,ou=groups,dc=example' the first RDN is cn='x,ou=groups', which
+    sits directly under dc=example and not under ou=groups.
+
+    Written here rather than taken from ldap3, whose parser refuses an
+    unescaped '=' inside a value. Directories accept and return DNs like that
+    (Active Directory does), so refusing them would put real groups outside
+    every branch. Legacy quoted values are refused instead: they are rare, and
+    a quoted comma is exactly the kind of thing that must not be misread.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+
+    rdns, current, token = [], [], []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 >= len(text):
+                return None
+            token.append(text[i:i + 2])   # kept escaped; unescaped per value below
+            i += 2
+            continue
+        if ch == '"':
+            return None
+        if ch in ",;+":
+            ava = _parse_ava("".join(token))
+            if ava is None:
+                return None
+            current.append(ava)
+            token = []
+            if ch != "+":
+                rdns.append(frozenset(current))
+                current = []
+            i += 1
+            continue
+        token.append(ch)
+        i += 1
+
+    ava = _parse_ava("".join(token))
+    if ava is None:
+        return None
+    current.append(ava)
+    rdns.append(frozenset(current))
+    return tuple(rdns)
+
+
+_ATTRIBUTE_TYPE_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]*|\d+(\.\d+)*")
+
+
+def _parse_ava(token):
+    """'attr=value' -> (attr, folded value), split at the first unescaped '='."""
+    i = 0
+    while i < len(token):
+        if token[i] == "\\":
+            i += 2
+            continue
+        if token[i] == "=":
+            break
+        i += 1
+    else:
+        return None
+    attr = token[:i].strip()
+    if not _ATTRIBUTE_TYPE_RE.fullmatch(attr):
+        return None
+    val = token[i + 1:].lstrip()
+    # Trailing whitespace is insignificant unless it was escaped.
+    while val and val[-1] in " \t" and not (len(val) >= 2 and val[-2] == "\\"):
+        val = val[:-1]
+    return attr.lower(), _unescape_rdn_value(val).lower()
+
+
+def dn_within(dn, ancestor):
+    """
+    True if `dn` is `ancestor` or sits underneath it.
+
+    Compared RDN by RDN on parsed DNs. A plain string-suffix test would let an
+    escaped comma pass a DN off as being inside a branch it is not in, and
+    every containment check here is a permission decision. Anything that does
+    not parse is outside, so a malformed DN fails closed.
+    """
+    d, a = parse_dn(dn), parse_dn(ancestor)
+    if not d or not a or len(d) < len(a):
+        return False
+    return d[len(d) - len(a):] == a
+
+
 @dataclass(frozen=True)
 class Config:
     admin_group: str

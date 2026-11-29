@@ -223,8 +223,12 @@ def preview_location(conn, location, plan_entry, evaluator, ldap=ldap_client):
         return report
 
     if info["bind_password_env"] and not _env_set(info["bind_password_env"]):
-        report["warnings"].append(
-            f"{info['bind_password_env']} is not set, so the run would not be able to bind.")
+        try:
+            config.check_bind_password_env(info["bind_password_env"])
+            problem = f"{info['bind_password_env']} is not set"
+        except config.ConfigError as e:
+            problem = str(e)
+        report["warnings"].append(f"{problem}, so the run would not be able to bind.")
 
     try:
         current = ldap.read_output_subtree(base_dn, server=_server_dict(server, info))
@@ -293,8 +297,7 @@ def _server_dict(server, info):
 
 
 def _env_set(name):
-    import os
-    return bool(os.environ.get(name))
+    return config.bind_password_set(name)
 
 
 # ---------------------------------------------------------------------------

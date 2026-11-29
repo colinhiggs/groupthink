@@ -72,16 +72,8 @@ def _norm(value):
 
 
 def dn_within(dn, ancestor):
-    """
-    True if `dn` is `ancestor` or sits underneath it.
-
-    Both are compared in normalised form. Note this is a string-suffix test on
-    a folded DN, not schema-aware DN comparison — see normalize_identifier.
-    """
-    if dn is None or ancestor is None:
-        return False
-    d, a = _norm(dn), _norm(ancestor)
-    return d == a or d.endswith("," + a)
+    """True if `dn` is `ancestor` or sits underneath it. See config.dn_within."""
+    return config.dn_within(dn, ancestor)
 
 
 # ---------------------------------------------------------------------------
@@ -184,9 +176,17 @@ def _path_ids(path):
 # Servers
 # ---------------------------------------------------------------------------
 
+def _check_password_env(name):
+    try:
+        config.check_bind_password_env(name)
+    except config.ConfigError as e:
+        raise Conflict(str(e)) from e
+
+
 def add_server(conn, principal, name, uri, bind_dn=None, bind_password_env=None, start_tls=False):
     """Register a directory. Administrative: only the admin group may do this."""
     _require_admin(principal, "register an LDAP server")
+    _check_password_env(bind_password_env)
     cur = _guard_integrity(lambda: conn.execute(
         """INSERT INTO ldap_server (name, uri, bind_dn, bind_password_env, start_tls)
            VALUES (?, ?, ?, ?, ?)""",
@@ -214,6 +214,8 @@ def update_server(conn, principal, server_id, name=_UNSET, uri=_UNSET, bind_dn=_
     """Change a registered server. Administrative."""
     _require_admin(principal, "change an LDAP server")
     get_server(conn, server_id)
+    if bind_password_env is not _UNSET:
+        _check_password_env(bind_password_env)
     fields = {"name": name, "uri": uri, "bind_dn": bind_dn,
               "bind_password_env": bind_password_env, "start_tls": start_tls}
     sets, args = [], []
@@ -254,10 +256,56 @@ def delete_server(conn, principal, server_id, force=False):
 # Branches
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Directory namespaces
+# ---------------------------------------------------------------------------
+#
+# Permissions name groups by DN alone, with no server attached. That is only
+# unambiguous if each DN the authorisation model reads can belong to one
+# directory: otherwise a group in one directory would satisfy a grant meant for
+# a same-named group in another, and any directory a user signs in from could
+# assert membership of any group at all, the admin group included.
+#
+# So every source and identity branch claims its subtree for its own server,
+# claims may not overlap across servers, and a server's word on group
+# membership counts only inside its own claims (see identity.groups_for).
+# Output locations are not claims: they are where results are written, and
+# mirroring a published set into a second directory with the same layout is a
+# legitimate thing to do.
+
+def namespace_claims(conn):
+    """(server_id, base_dn) for every source and identity branch."""
+    return _rows(conn, """SELECT server_id, base_dn FROM source_branch
+                          UNION ALL
+                          SELECT server_id, base_dn FROM identity_branch""")
+
+
+def namespace_servers(conn, dn):
+    """The ids of the servers whose registered branches contain `dn`."""
+    return {r["server_id"] for r in namespace_claims(conn) if dn_within(dn, r["base_dn"])}
+
+
+def _require_namespace_free(conn, server_id, base_dn):
+    """Refuse a branch that is not a DN, or that overlaps another server's claim."""
+    if not config.parse_dn(base_dn):
+        raise Conflict(f"{base_dn!r} is not a valid DN")
+    for claim in namespace_claims(conn):
+        if claim["server_id"] == server_id:
+            continue
+        if dn_within(base_dn, claim["base_dn"]) or dn_within(claim["base_dn"], base_dn):
+            other = get_server(conn, claim["server_id"])
+            raise Conflict(
+                f"{base_dn} overlaps {claim['base_dn']}, which is already registered on "
+                f"server '{other['name']}'. Permissions name groups by DN alone, so the "
+                "same DN on two directories would make a grant on one apply to the other."
+            )
+
+
 def add_source_branch(conn, principal, server_id, base_dn, label):
     """Register a base DN to read groups from."""
     _require_admin(principal, "register a source branch")
     get_server(conn, server_id)
+    _require_namespace_free(conn, server_id, base_dn)
     cur = _guard_integrity(lambda: conn.execute(
         """INSERT INTO source_branch (server_id, base_dn, base_dn_key, label)
            VALUES (?, ?, ?, ?)""",
@@ -311,6 +359,7 @@ def add_identity_branch(conn, principal, server_id, base_dn, label,
     """Register a base DN to look users up in. Administrative."""
     _require_admin(principal, "register an identity branch")
     get_server(conn, server_id)
+    _require_namespace_free(conn, server_id, base_dn)
     cur = _guard_integrity(lambda: conn.execute(
         """INSERT INTO identity_branch
                (server_id, base_dn, base_dn_key, label, user_filter, enabled)
@@ -402,6 +451,7 @@ def add_output_location(conn, principal, node_id, server_id, base_dn, label,
     admin has given write access to one delegated branch and nothing else.
     """
     _require_admin(principal, "add an output location")
+    _check_password_env(bind_password_env)
     node = get_node(conn, node_id)
     if node["kind"] != FOLDER:
         raise Conflict("only a folder can be published to a location — an "
@@ -480,6 +530,8 @@ def update_output_location(conn, principal, location_id, label=_UNSET,
     """Change a location's label or the identity that writes to it."""
     _require_admin(principal, "change an output location")
     get_output_location(conn, location_id)
+    if bind_password_env is not _UNSET:
+        _check_password_env(bind_password_env)
     sets, args = [], []
     for column, value in (("label", label), ("bind_dn", bind_dn),
                           ("bind_password_env", bind_password_env)):

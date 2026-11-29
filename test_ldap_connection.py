@@ -46,7 +46,7 @@ class Base(unittest.TestCase):
             mock.patch.dict(os.environ, {"LDAP_URL": "ldaps://ldap.example.com",
                                          "LDAP_BIND_DN": "cn=reader",
                                          "LDAP_BIND_PASSWORD": "pw",
-                                         "SERVER_PW": "server-pw"}),
+                                         "GROUPTHINK_BIND_SERVER": "server-pw"}),
         ]
         for p in patches:
             p.start()
@@ -54,7 +54,7 @@ class Base(unittest.TestCase):
 
     def registered(self, **overrides):
         server = {"uri": "ldap://ldap.example.com", "bind_dn": "cn=app",
-                  "bind_password_env": "SERVER_PW", "start_tls": False}
+                  "bind_password_env": "GROUPTHINK_BIND_SERVER", "start_tls": False}
         server.update(overrides)
         return ldap_client._connection_for(server)
 
