@@ -29,8 +29,9 @@ out.
 ## Documentation
 
 - **[Admin Guide](docs/admin-guide.md)** — installing, configuring, and
-  running Groupthink: directory servers and branches, identity resolution,
-  permissions, and publishing/scheduling.
+  running Groupthink, including [in Kubernetes](docs/admin-guide.md#running-in-kubernetes):
+  directory servers and branches, identity resolution, permissions, and
+  publishing/scheduling.
 - **[User Guide](docs/user-guide.md)** — building, saving, and managing set
   expressions day to day.
 

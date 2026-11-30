@@ -11,6 +11,7 @@ to use it once it's running, see [User Guide](user-guide.md).
 - [Requirements](#requirements)
 - [Quick start (development / evaluation)](#quick-start-development--evaluation)
 - [Running for real](#running-for-real)
+- [Running in Kubernetes](#running-in-kubernetes)
 - [Configuration reference](#configuration-reference)
 - [Directory model: servers, branches, output locations](#directory-model-servers-branches-output-locations)
 - [Identity: how sign-in becomes a directory DN](#identity-how-sign-in-becomes-a-directory-dn)
@@ -123,6 +124,250 @@ to `0` for a plain-HTTP internal trial only.
   POST to `/api/` must be sent as `application/json`, or it's refused with
   415. Behind a reverse proxy, make sure it passes the original `Host`
   header through, or same-site requests will be refused as cross-site.
+
+## Running in Kubernetes
+
+Groupthink reads its secrets from environment variables only, never from
+the database or the config file. In Kubernetes that means a **Secret**,
+exposed to the container as environment variables. Everything else can come
+from a **ConfigMap**.
+
+### What is secret
+
+| Variable | What it is |
+|---|---|
+| `GROUPTHINK_SECRET_KEY` | Signs session cookies. Anyone holding it can forge a session as anyone. |
+| `GOOGLE_CLIENT_SECRET`, `MICROSOFT_CLIENT_SECRET` | OAuth client secrets, for whichever providers you use. |
+| `GROUPTHINK_BIND_*` | Bind passwords, one per variable named on the admin page. See [Bind password variables](#bind-password-variables). |
+
+Client ids, tenant, admin group, resolvers and the like aren't secret. Put
+them in the config file, which goes in a ConfigMap.
+
+### Make sure Secrets are encrypted at rest
+
+By default Kubernetes stores Secrets in etcd **base64-encoded, not
+encrypted**. Anyone who can read etcd or its backups can read them. Turn on
+encryption at rest before creating Groupthink's Secret:
+
+- **Managed clusters** (GKE, EKS, AKS and others) offer envelope encryption
+  of Secrets with the cloud provider's key management service. Some turn it
+  on by default and some need it enabled, so check your provider's
+  documentation and your cluster's settings.
+- **Clusters you run yourself:** give the API server an
+  `EncryptionConfiguration` (`--encryption-provider-config`). Prefer the
+  `kms` provider (KMS v2), which keeps the key outside the cluster. The
+  `aescbc` or `secretbox` providers keep it in a file on the control-plane
+  nodes. For example:
+
+  ```yaml
+  apiVersion: apiserver.config.k8s.io/v1
+  kind: EncryptionConfiguration
+  resources:
+    - resources: ["secrets"]
+      providers:
+        - kms:
+            apiVersion: v2
+            name: my-kms
+            endpoint: unix:///var/run/kms-plugin/socket.sock
+        - identity: {}
+  ```
+
+  `identity: {}` stays last, so Secrets written before encryption was turned
+  on can still be read.
+
+Encryption only applies to what's written after it's turned on. If any
+Secrets already exist, rewrite them so they're stored encrypted:
+
+```bash
+kubectl get secrets --all-namespaces -o json | kubectl replace -f -
+```
+
+On a self-run cluster, you can confirm it worked by reading the Secret
+straight from etcd. An encrypted value starts with `k8s:enc:` rather than
+readable text:
+
+```bash
+ETCDCTL_API=3 etcdctl get /registry/secrets/groupthink/groupthink-secrets | hexdump -C | head
+```
+
+Encryption at rest protects etcd and its backups. It doesn't protect against
+someone allowed to read the Secret through the API, so also limit that with
+RBAC: only Groupthink's own namespace should hold the Secret, and only its
+administrators should be able to `get` Secrets there.
+
+### Create the Secret
+
+Create it from the command line rather than from a YAML file, so the values
+never end up in version control:
+
+```bash
+kubectl create namespace groupthink
+
+kubectl -n groupthink create secret generic groupthink-secrets \
+  --from-literal=GROUPTHINK_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')" \
+  --from-literal=MICROSOFT_CLIENT_SECRET='…' \
+  --from-literal=GROUPTHINK_BIND_LDAP1='…' \
+  --from-literal=GROUPTHINK_BIND_SETS_WRITER='…'
+```
+
+To add or change one value later, use `kubectl edit secret` or `kubectl
+patch`, then restart the pod, because environment variables are only read
+when a container starts:
+
+```bash
+kubectl -n groupthink rollout restart deployment/groupthink
+```
+
+Keep `GROUPTHINK_SECRET_KEY` the same across restarts. Changing it signs
+everybody out.
+
+If your organisation keeps secrets in an external store such as Vault, AWS
+Secrets Manager, Azure Key Vault or Google Secret Manager, the External
+Secrets Operator can keep the Kubernetes Secret in step with it. The
+Deployment below doesn't change. The Secrets Store CSI driver mounts secrets
+as files, which Groupthink won't read, so use it only with its option to
+sync them into a Kubernetes Secret.
+
+### Configuration, storage and the deployment
+
+The non-secret configuration goes in a ConfigMap, mounted as the file
+`GROUPTHINK_CONFIG` points at:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: groupthink-config
+  namespace: groupthink
+data:
+  config.json: |
+    {
+      "admin_group": "cn=groupthink-admins,ou=groups,dc=example,dc=com",
+      "database": "/data/groupthink.db",
+      "identity_resolvers": [
+        {"strategy": "attribute", "claim": "oid", "attribute": "employeeNumber"}
+      ]
+    }
+```
+
+Groupthink keeps its data in one SQLite file, so give it a persistent
+volume. SQLite has to be used from a single machine, and not over a network
+filesystem such as NFS, whose locking it can't rely on. That means **one
+replica**, a `ReadWriteOnce` volume, and the `Recreate` strategy so the old
+pod has stopped before the new one starts.
+
+The publishing worker needs the same database, so run it as a second
+container in the same pod rather than as a CronJob, which would need the
+volume on another node. It runs the worker every 5 minutes; only locations
+actually due are published.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: groupthink-data
+  namespace: groupthink
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: groupthink
+  namespace: groupthink
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: groupthink}
+  template:
+    metadata:
+      labels: {app: groupthink}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: web
+          image: registry.example.com/groupthink:1.0
+          command: ["gunicorn", "--bind", "0.0.0.0:8000", "app:app"]
+          ports:
+            - containerPort: 8000
+          env: &environment
+            - name: LDAP_MOCK
+              value: "0"
+            - name: GROUPTHINK_CONFIG
+              value: /etc/groupthink/config.json
+            - name: MICROSOFT_CLIENT_ID
+              value: "00000000-0000-0000-0000-000000000000"
+            - name: MICROSOFT_TENANT
+              value: example.com
+          envFrom: &secrets
+            - secretRef:
+                name: groupthink-secrets
+          volumeMounts: &mounts
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /etc/groupthink
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext: &hardened
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+        - name: publisher
+          image: registry.example.com/groupthink:1.0
+          command: ["sh", "-c", "while true; do python -m publish_worker; sleep 300; done"]
+          env: *environment
+          envFrom: *secrets
+          volumeMounts: *mounts
+          securityContext: *hardened
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: groupthink-data
+        - name: config
+          configMap:
+            name: groupthink-config
+        - name: tmp
+          emptyDir: {}
+```
+
+A few things to note about this example:
+
+- **`envFrom` exposes every key in the Secret** as an environment variable
+  of the same name, which is why the keys are named exactly like the
+  variables. To pass only some of them, use `env` with `valueFrom.secretKeyRef`
+  instead.
+- **The image** isn't part of this repository. It needs Python, the packages
+  in `requirements.txt`, and gunicorn or another production WSGI server.
+- **`readOnlyRootFilesystem`** works because Groupthink only writes the
+  database, on its volume. gunicorn also needs a writable temporary
+  directory, which is what the `emptyDir` at `/tmp` is for. If your image
+  needs to write anywhere else, mount an `emptyDir` there too.
+- **Anyone who can exec into the pod** can read its environment, secrets
+  included. Restrict `pods/exec` with RBAC as you would Secrets.
+
+### In front of it
+
+Put an Ingress (or Gateway) in front of the Service with TLS, and keep
+`GROUPTHINK_SECURE_COOKIES` at its default. Make sure the ingress passes the
+original `Host` header through, which most do by default, or the
+[cross-site check](#sessions-and-cross-site-requests) refuses the
+application's own requests. If you use
+[header sign-in from a reverse proxy](#behind-a-reverse-proxy), the trusted
+proxies are your ingress controller's pod addresses. Pod addresses change,
+so trust the pod network range, and use a NetworkPolicy to make sure only
+the ingress controller can reach Groupthink's pods.
 
 ## Configuration reference
 
