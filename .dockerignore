@@ -1,0 +1,19 @@
+# Only what the Dockerfile copies is needed; keep everything else out of the
+# build context, above all local state and anything that might hold secrets.
+.git
+.venv
+venv
+env
+.env
+*.env
+.claude
+__pycache__
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+*.db.backup
+*.sqlite
+*.sqlite3
+test_*.py
+docs

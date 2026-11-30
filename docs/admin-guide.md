@@ -296,7 +296,6 @@ spec:
       containers:
         - name: web
           image: registry.example.com/groupthink:1.0
-          command: ["gunicorn", "--bind", "0.0.0.0:8000", "app:app"]
           ports:
             - containerPort: 8000
           env: &environment
@@ -348,8 +347,18 @@ A few things to note about this example:
   of the same name, which is why the keys are named exactly like the
   variables. To pass only some of them, use `env` with `valueFrom.secretKeyRef`
   instead.
-- **The image** isn't part of this repository. It needs Python, the packages
-  in `requirements.txt`, and gunicorn or another production WSGI server.
+- **The image** is built from the repository's `Dockerfile` and pushed to
+  your registry:
+
+  ```bash
+  docker build -t registry.example.com/groupthink:1.0 .
+  docker push registry.example.com/groupthink:1.0
+  ```
+
+  It runs gunicorn as an unprivileged user (uid 10001, matching
+  `runAsUser`), keeps the database at `/data/groupthink.db`, and contains no
+  secrets or configuration. The `web` container uses the image's own start
+  command; the `publisher` container replaces it with the worker loop.
 - **`readOnlyRootFilesystem`** works because Groupthink only writes the
   database, on its volume. gunicorn also needs a writable temporary
   directory, which is what the `emptyDir` at `/tmp` is for. If your image
