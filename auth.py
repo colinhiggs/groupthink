@@ -379,7 +379,7 @@ def callback(provider):
         if not claims:
             claims = client.userinfo(token=token)
         who = _identity_from_claims(provider, claims)
-        dn = _directory_dn_for(who, unverified_email=claims.get("email_verified") is False)
+        dn = _directory_dn_for(who, unverified_email=bool(claims.get("email")) and not who.email)
     except LoginError as e:
         return redirect(url_for("auth.login", error=str(e)))
     except Exception as e:                       # provider or network failure
@@ -390,26 +390,47 @@ def callback(provider):
     return redirect(url_for("index"))
 
 
+def _email_is_vouched_for(provider, claims):
+    """
+    Whether the provider says this account has proven it owns its address.
+
+    Google sends email_verified. Microsoft never does, and its email claim is
+    not verified: it is an attribute that can be set to an address the account
+    does not own. Microsoft's optional xms_edov claim ("email domain owner
+    verified") is what vouches for it there, and it has to be added to the app
+    registration's token configuration to be sent at all.
+    """
+    if claims.get("email_verified") is True:
+        return True
+    if provider == "microsoft":
+        return claims.get("xms_edov") in (True, 1, "1", "true", "True")
+    return False
+
+
 def _identity_from_claims(provider, claims):
     """
-    The provider's assertion, with any *unverified* email removed.
+    The provider's assertion, with an email it does not vouch for removed.
 
-    Google will happily assert an address the account has not proven it owns,
-    and letting that be matched against a directory entry would let someone
-    claim a colleague's by putting their address on a fresh account. Microsoft
-    does not send email_verified at all; addresses in a tenant directory are
-    controlled by the tenant, so absence is accepted while an explicit false is
-    not.
+    An address the provider has not verified could be anyone's: matching it
+    against the directory would let someone claim a colleague's entry by
+    putting their address on a fresh account. So it is only kept when the
+    provider vouches for it (see _email_is_vouched_for), and it is removed from
+    the raw claims too, so an attribute or template resolver cannot pick it up
+    there instead. preferred_username is never used as an address: Microsoft
+    documents it as changeable and not for deciding access.
 
     Dropping the address rather than refusing the sign-in outright is what lets
     a deployment join on something better than an email — a tenant object id,
     an employee number — without being held to the quality of a claim it does
     not use. With nothing else to match on, resolution then fails and says so.
     """
-    email = (claims.get("email") or claims.get("preferred_username") or "").strip()
-    if email and claims.get("email_verified") is False:
-        log.info("sign-in: ignoring unverified address %s from %s", email, provider)
+    claims = dict(claims)
+    email = (claims.get("email") or "").strip()
+    if email and not _email_is_vouched_for(provider, claims):
+        log.info("sign-in: ignoring address %s from %s, which it does not vouch for",
+                 email, provider)
         email = ""
+        claims.pop("email", None)
 
     name = (claims.get("name") or claims.get("given_name") or email).strip()
     return identity_module.Identity(provider=provider, email=email, name=name, claims=claims)
@@ -423,6 +444,9 @@ def _directory_dn_for(who, unverified_email=False):
         if unverified_email:
             message += (" The address this account signed in with has not been "
                         "verified with the provider, so it was not used.")
+            if who.provider == "microsoft":
+                message += (" An administrator can match Microsoft accounts by their "
+                            "object id (the oid claim) instead.")
         log.info("sign-in refused for %s: %s", who, message)
         raise LoginError(message) from e
 

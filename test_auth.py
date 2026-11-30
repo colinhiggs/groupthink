@@ -64,8 +64,8 @@ class TestClaims(unittest.TestCase):
         import auth
         self.auth = auth
 
-    def claims(self, claims):
-        return self.auth._identity_from_claims("google", claims)
+    def claims(self, claims, provider="google"):
+        return self.auth._identity_from_claims(provider, claims)
 
     def test_a_verified_email_is_carried_through(self):
         who = self.claims({"email": "alice@example.com", "email_verified": True,
@@ -77,18 +77,64 @@ class TestClaims(unittest.TestCase):
         who = self.claims({"email": "victim@example.com", "email_verified": False})
         self.assertEqual(who.email, "")
 
-    def test_absent_verification_is_accepted(self):
-        # Microsoft omits email_verified; tenant addresses are tenant-controlled.
-        self.assertEqual(self.claims({"email": "bob@example.com"}).email,
-                         "bob@example.com")
+    def test_absent_verification_is_not_trusted(self):
+        self.assertEqual(self.claims({"email": "bob@example.com"}).email, "")
 
-    def test_preferred_username_is_used_when_email_is_absent(self):
-        self.assertEqual(self.claims({"preferred_username": "carla@example.com"}).email,
-                         "carla@example.com")
+    def test_microsoft_email_alone_is_not_trusted(self):
+        # Microsoft never sends email_verified, and its email claim can be set
+        # to an address the account does not own.
+        who = self.claims({"email": "victim@example.com", "oid": "x"}, "microsoft")
+        self.assertEqual(who.email, "")
+
+    def test_microsoft_email_is_trusted_when_its_domain_is_verified(self):
+        for edov in (True, "true", 1):
+            who = self.claims({"email": "bob@example.com", "xms_edov": edov}, "microsoft")
+            self.assertEqual(who.email, "bob@example.com", edov)
+
+    def test_xms_edov_only_counts_for_microsoft(self):
+        who = self.claims({"email": "bob@example.com", "xms_edov": True}, "google")
+        self.assertEqual(who.email, "")
+
+    def test_an_untrusted_email_is_removed_from_the_claims_too(self):
+        # Otherwise an attribute or template resolver could read it there.
+        who = self.claims({"email": "victim@example.com", "oid": "x"}, "microsoft")
+        self.assertNotIn("email", who.claims)
+        self.assertEqual(who.claims["oid"], "x")
+
+    def test_preferred_username_is_never_used_as_an_address(self):
+        for provider in ("google", "microsoft"):
+            who = self.claims({"preferred_username": "carla@example.com"}, provider)
+            self.assertEqual(who.email, "", provider)
+
+    def test_the_original_claims_are_not_modified(self):
+        original = {"email": "victim@example.com"}
+        self.claims(original, "microsoft")
+        self.assertEqual(original, {"email": "victim@example.com"})
 
     def test_every_claim_is_kept_for_the_resolvers_to_use(self):
-        who = self.claims({"email": "alice@example.com", "oid": "abc-123"})
+        who = self.claims({"email": "alice@example.com", "email_verified": True,
+                           "oid": "abc-123"})
         self.assertEqual(who.claims["oid"], "abc-123")
+        self.assertEqual(who.claims["email"], "alice@example.com")
+
+
+class TestUntrustedMicrosoftAddress(Base):
+    def test_sign_in_is_refused_and_points_at_the_oid(self):
+        import auth
+        who = auth._identity_from_claims(
+            "microsoft", {"email": "alice@example.com", "oid": "1234"})
+        with self.app_module.app.test_request_context():
+            with self.assertRaises(auth.LoginError) as caught:
+                auth._directory_dn_for(who, unverified_email=True)
+        self.assertIn("not been verified", str(caught.exception))
+        self.assertIn("oid", str(caught.exception))
+
+    def test_a_vouched_for_address_still_signs_in(self):
+        import auth
+        who = auth._identity_from_claims(
+            "microsoft", {"email": "alice@example.com", "xms_edov": True})
+        with self.app_module.app.test_request_context():
+            self.assertEqual(auth._directory_dn_for(who), ALICE)
 
 
 class TestSignInRequired(Base):

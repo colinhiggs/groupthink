@@ -37,7 +37,7 @@ out.
 ## Upgrading from a version before November 2026
 
 A security review in November 2026 tightened several defaults, and two new
-sign-in options followed (commits `0598dfa` to `403b04d`). An existing
+sign-in options followed (from commit `0598dfa` on). An existing
 deployment may need some of the following before it works as it did. Each
 item links to the details in the Admin Guide.
 
@@ -61,6 +61,15 @@ item links to the details in the Admin Guide.
   that change something are refused when their `Origin` names a different
   host, so a proxy that rewrites `Host` would make the app's own requests
   look cross-site. See [Sessions and cross-site requests](docs/admin-guide.md#sessions-and-cross-site-requests).
+
+- **If you sign people in with Microsoft and match them by email**, add the
+  optional `xms_edov` claim to the app registration, or better, match on the
+  `oid` claim instead. Microsoft addresses are no longer trusted without it,
+  and sign-in is refused. See [Microsoft accounts](docs/admin-guide.md#microsoft-accounts).
+- **If a `template` resolver uses an email placeholder**, add
+  `email_domains` listing your own domains. The application refuses to start
+  without it, and refuses `{name}` in templates altogether. See
+  [How to match: resolvers](docs/admin-guide.md#how-to-match-resolvers).
 
 **Check after you upgrade**
 

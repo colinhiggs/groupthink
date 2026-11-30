@@ -234,7 +234,7 @@ users).
 | Provider | Client ID | Client Secret | Notes |
 |---|---|---|---|
 | Google | `GOOGLE_CLIENT_ID` | `GOOGLE_CLIENT_SECRET` | — |
-| Microsoft | `MICROSOFT_CLIENT_ID` | `MICROSOFT_CLIENT_SECRET` | `MICROSOFT_TENANT` restricts sign-in to one Entra tenant; unset (`common`) accepts any tenant plus personal Microsoft accounts, which usually isn't what you want for an internal tool. |
+| Microsoft | `MICROSOFT_CLIENT_ID` | `MICROSOFT_CLIENT_SECRET` | `MICROSOFT_TENANT` restricts sign-in to one Entra tenant; set it. See [Microsoft accounts](#microsoft-accounts) for matching people. |
 
 Register the redirect URI as `https://your-host/auth/<provider>/callback`
 (e.g. `.../auth/google/callback`) with the provider. PKCE is used
@@ -352,9 +352,9 @@ start rather than a mystery for the first person who tries to sign in.
 | Strategy | Settings | What it does |
 |---|---|---|
 | `dn` | `claim` | Takes one claim as a DN as it stands. The default for [REMOTE_USER sign-in](#sign-in-by-a-web-server-in-front-remote_user). The entry still has to exist in an identity branch. |
-| `email` (default) | `attributes` (optional list) | Matches the verified email against `mail` / `userPrincipalName` |
+| `email` (default) | `attributes` (optional list) | Matches the verified email against `mail` / `userPrincipalName`. Only an address the provider vouches for is used; see [Which addresses are trusted](#which-addresses-are-trusted). |
 | `attribute` | `claim`, `attribute` | Matches one OAuth claim against one directory attribute — a stronger join than email, since people's addresses change but an object id usually doesn't |
-| `template` | `dn` | Builds a DN directly from claims, e.g. `"uid={email_local},ou=people,dc=example,dc=com"`. Placeholders: `{email}`, `{email_local}`, `{email_domain}`, `{provider}`, `{name}`, `{claims[somekey]}`. Every substituted value is RDN-escaped. The built DN still has to exist in a real identity branch — a template is a shortcut for the search, not a way around the check. |
+| `template` | `dn`, and `email_domains` if it uses the address | Builds a DN directly from claims, e.g. `"uid={email_local},ou=people,dc=example,dc=com"` with `"email_domains": ["example.com"]`. Placeholders: `{email}`, `{email_local}`, `{email_domain}`, `{provider}`, `{claims[somekey]}`. A template using any of the email placeholders must list the domains whose addresses it may use: an address on any other domain matches nothing, and the next resolver is tried. Without that, `{email_local}` would turn anyone's `alice@their-own-domain` into `uid=alice`, so it's refused at startup. There's no `{name}`, because a display name is whatever its owner typed. Every substituted value is RDN-escaped. The built DN still has to exist in a real identity branch — a template is a shortcut for the search, not a way around the check. |
 | `python` | `handler` (`"module:function"`) | Calls a Python function you supply |
 | `command` | `command` (argv list), `timeout` (seconds, default 5) | Runs an external program you supply |
 
@@ -367,6 +367,33 @@ to email:
   {"strategy": "email"}
 ]}
 ```
+
+#### Which addresses are trusted
+
+An email address is only used, by any resolver, when the provider vouches
+that the account owns it. Otherwise it's dropped before the resolvers see it,
+including from the raw claims, so `{claims[email]}` and an `attribute` resolver
+on `email` can't read it either.
+
+- **Google** sends `email_verified`, and the address is used when it's true.
+- **Microsoft** never sends `email_verified`, and its `email` claim isn't
+  verified: it can be set to an address the account doesn't own. See
+  [Microsoft accounts](#microsoft-accounts).
+- `preferred_username` is never treated as an address. Microsoft documents it
+  as changeable and not for deciding access, and the same goes for claims
+  like `upn`. Don't match on them with an `attribute` or `template` resolver.
+
+#### Microsoft accounts
+
+Match Microsoft accounts on the `oid` claim, the account's object id, which
+doesn't change. If your directory records it, use an `attribute` resolver as
+in the example above.
+
+If you need to match on email, add Microsoft's optional `xms_edov` claim
+("email domain owner verified") to the app registration's token
+configuration. Groupthink uses a Microsoft address only when that claim is
+true. Without it, a Microsoft sign-in that relies on its address is refused,
+and the message suggests matching on `oid` instead.
 
 #### Writing a callout (`python` or `command`)
 

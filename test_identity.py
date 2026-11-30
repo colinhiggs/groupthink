@@ -216,7 +216,8 @@ class TestBuiltInResolvers(Base):
         self.assertEqual(self.resolve(who("bob@example.com")).dn, BOB)
 
     def test_a_dn_template_still_has_to_exist_in_a_branch(self):
-        self.resolvers([{"strategy": "template", "dn": "uid={email_local}," + PEOPLE}])
+        self.resolvers([{"strategy": "template", "dn": "uid={email_local}," + PEOPLE,
+                         "email_domains": ["example.com"]}])
         self.assertEqual(self.resolve(who("alice@example.com")).dn, ALICE)
         with self.assertRaises(identity.IdentityError):
             self.resolve(who("nobody@example.com"))
@@ -224,7 +225,8 @@ class TestBuiltInResolvers(Base):
     def test_a_template_cannot_be_talked_out_of_its_branch(self):
         # The substituted value is RDN-escaped, so a comma in a claim is part of
         # the name rather than the start of another RDN.
-        self.resolvers([{"strategy": "template", "dn": "uid={email_local}," + PEOPLE}])
+        self.resolvers([{"strategy": "template", "dn": "uid={email_local}," + PEOPLE,
+                         "email_domains": ["example.com"]}])
         with self.assertRaises(identity.IdentityError):
             self.resolve(who("alice,ou=admins,dc=example,dc=com@example.com"))
 
@@ -232,6 +234,67 @@ class TestBuiltInResolvers(Base):
         self.resolvers([{"strategy": "email"},
                         {"strategy": "attribute", "claim": "sub", "attribute": "uid"}])
         self.assertEqual(self.resolve(who("alice@example.com", sub="bob")).dn, ALICE)
+
+
+class TestTemplatesOnlyTrustAddressesFromTheirDomains(Base):
+    """
+    {email_local} is only someone's name in a domain the deployment owns:
+    alice@attacker.example is not uid=alice.
+    """
+
+    TEMPLATE = "uid={email_local}," + PEOPLE
+
+    def template(self, **extra):
+        self.resolvers([{"strategy": "template", "dn": self.TEMPLATE, **extra}])
+
+    def test_an_email_placeholder_without_email_domains_is_refused(self):
+        for dn in (self.TEMPLATE, "uid={email}," + PEOPLE, "ou={email_domain}," + PEOPLE):
+            self.resolvers([{"strategy": "template", "dn": dn}])
+            with self.assertRaises(config.ConfigError, msg=dn):
+                identity.configured_resolvers()
+
+    def test_an_address_on_another_domain_matches_nobody(self):
+        self.template(email_domains=["example.com"])
+        with self.assertRaises(identity.IdentityError):
+            self.resolve(who("alice@attacker.example"))
+
+    def test_an_address_on_an_allowed_domain_matches(self):
+        self.template(email_domains=["example.com"])
+        self.assertEqual(self.resolve(who("alice@example.com")).dn, ALICE)
+
+    def test_domains_compare_without_case(self):
+        self.template(email_domains=["Example.COM"])
+        self.assertEqual(self.resolve(who("alice@EXAMPLE.com")).dn, ALICE)
+
+    def test_a_subdomain_is_not_its_parent(self):
+        self.template(email_domains=["example.com"])
+        with self.assertRaises(identity.IdentityError):
+            self.resolve(who("alice@evil.example.com"))
+
+    def test_the_domain_is_the_part_after_the_last_at(self):
+        self.template(email_domains=["example.com"])
+        with self.assertRaises(identity.IdentityError):
+            self.resolve(who("alice@example.com@attacker.example"))
+
+    def test_another_domain_falls_through_to_the_next_resolver(self):
+        self.resolvers([{"strategy": "template", "dn": self.TEMPLATE,
+                         "email_domains": ["example.com"]},
+                        {"strategy": "attribute", "claim": "sub", "attribute": "uid"}])
+        self.assertEqual(self.resolve(who("someone@attacker.example", sub="bob")).dn, BOB)
+
+    def test_name_is_refused(self):
+        self.resolvers([{"strategy": "template", "dn": "uid={name}," + PEOPLE}])
+        with self.assertRaises(config.ConfigError):
+            identity.configured_resolvers()
+
+    def test_an_unknown_placeholder_is_refused_at_startup(self):
+        self.resolvers([{"strategy": "template", "dn": "uid={nickname}," + PEOPLE}])
+        with self.assertRaises(config.ConfigError):
+            identity.configured_resolvers()
+
+    def test_a_template_from_claims_alone_needs_no_domains(self):
+        self.resolvers([{"strategy": "template", "dn": "uid={claims[sub]}," + PEOPLE}])
+        self.assertEqual(self.resolve(who("", sub="alice")).dn, ALICE)
 
 
 class TestResolverConfiguration(Base):

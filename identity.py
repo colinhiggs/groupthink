@@ -48,7 +48,8 @@ this application did before there was anything to configure.
     {"identity_resolvers": [
        {"strategy": "email"},
        {"strategy": "attribute", "claim": "oid", "attribute": "employeeNumber"},
-       {"strategy": "template", "dn": "uid={email_local},ou=people,dc=example,dc=com"},
+       {"strategy": "template", "dn": "uid={email_local},ou=people,dc=example,dc=com",
+        "email_domains": ["example.com"]},
        {"strategy": "python",  "handler": "mycompany.groupthink:resolve"},
        {"strategy": "command", "command": ["/usr/local/bin/groupthink-resolve"]}
     ]}
@@ -67,10 +68,15 @@ this application did before there was anything to configure.
 
   template   Build a DN out of claims without searching, for directories whose
              DNs are derivable. Placeholders are {email}, {email_local},
-             {email_domain}, {provider}, {name}, and {claims[whatever]} for a
-             raw claim. Every substituted value is RDN-escaped. The entry still
+             {email_domain}, {provider}, and {claims[whatever]} for a raw
+             claim. Every substituted value is RDN-escaped. The entry still
              has to exist and still has to be in an identity branch, so a
              template is a shortcut for the search, not a way around the check.
+
+             A template using an email placeholder needs `email_domains`, the
+             domains whose addresses it may use. Without it, {email_local}
+             would turn anyone's alice@their-own-domain into uid=alice. There
+             is no {name}: a display name is whatever its owner typed.
 
   python     "module:function", called as function(identity_dict).
 
@@ -260,15 +266,50 @@ def _resolve_attribute(spec, identity):
     return ("attrs", [(attribute, value)])
 
 
+# Template placeholders that come from the email address, and so are only as
+# trustworthy as its domain.
+EMAIL_PLACEHOLDERS = {"email", "email_local", "email_domain"}
+TEMPLATE_PLACEHOLDERS = EMAIL_PLACEHOLDERS | {"provider", "claims"}
+
+
+def _template_placeholders(template):
+    """The top-level names a DN template refers to: 'claims' for {claims[x]}."""
+    import string
+    names = set()
+    for _, field, _, _ in string.Formatter().parse(template):
+        if field is not None:
+            names.add(field.split(".")[0].split("[")[0])
+    return names
+
+
+def _email_domains(spec):
+    """The lowercased domains a template's email placeholders may come from."""
+    domains = spec.get("email_domains")
+    if isinstance(domains, str):
+        domains = [domains]
+    if not isinstance(domains, (list, tuple)):
+        return []
+    return [str(d).strip().lower().lstrip("@") for d in domains if str(d).strip()]
+
+
 def _resolve_template(spec, identity):
     template = _require(spec, "dn", "template")
-    local, _, domain = identity.email.partition("@")
+    local, _, domain = identity.email.rpartition("@")
+    if _template_placeholders(template) & EMAIL_PLACEHOLDERS:
+        allowed = _email_domains(spec)
+        if not allowed:
+            raise config.ConfigError(
+                "identity resolver 'template' uses the email address but has no "
+                "email_domains to say which addresses it may use")
+        if not identity.email or domain.lower() not in allowed:
+            # Someone else's domain: the part before the @ says nothing about
+            # who they are here. Not a failure, just not this resolver's person.
+            return None
     values = {
         "email": identity.email,
         "email_local": local,
         "email_domain": domain,
         "provider": identity.provider,
-        "name": identity.name,
         "claims": _EscapedClaims(identity.claims),
     }
     escaped = {k: (v if k == "claims" else config.escape_rdn_value(v))
@@ -278,7 +319,7 @@ def _resolve_template(spec, identity):
     except (KeyError, IndexError) as e:
         raise config.ConfigError(
             f"identity resolver 'template' refers to {e} which is not available; "
-            "use {email}, {email_local}, {email_domain}, {provider}, {name} "
+            "use {email}, {email_local}, {email_domain}, {provider} "
             "or {claims[some_claim]}") from e
     return ("dn", dn) if dn.strip() else None
 
@@ -458,6 +499,31 @@ def remote_user_identity(value):
     return Identity(provider=REMOTE_USER_PROVIDER, name=value, claims=claims)
 
 
+def _validate_template(spec):
+    """Refuse a template that would build a DN from something unvouched for."""
+    used = _template_placeholders(str(spec["dn"]))
+    if "name" in used:
+        raise config.ConfigError(
+            "identity resolver 'template' cannot use {name}: a display name is "
+            "whatever its owner typed, so anyone could choose someone else's")
+    unknown = used - TEMPLATE_PLACEHOLDERS
+    if unknown:
+        raise config.ConfigError(
+            f"identity resolver 'template' refers to {', '.join(sorted(unknown))}, "
+            "which is not available; use {email}, {email_local}, {email_domain}, "
+            "{provider} or {claims[some_claim]}")
+    if used & EMAIL_PLACEHOLDERS:
+        domains = _email_domains(spec)
+        if not domains:
+            raise config.ConfigError(
+                "identity resolver 'template' uses the email address, so it needs "
+                'email_domains, such as ["example.com"]: the domains whose addresses '
+                "it may use. Without it, {email_local} turns anyone's "
+                "alice@their-own-domain into the entry for alice.")
+        spec = {**spec, "email_domains": domains}
+    return spec
+
+
 def validate_resolvers(specs):
     """
     Check the resolver list before anything depends on it.
@@ -491,6 +557,8 @@ def validate_resolvers(specs):
             raise config.ConfigError(
                 "identity resolver 'command' wants a list of arguments, such as "
                 f'["/usr/local/bin/resolve", "--json"], not {spec["command"]!r}')
+        if strategy == "template":
+            spec = _validate_template(spec)
         if strategy == "python" and ":" not in str(spec["handler"]):
             raise config.ConfigError(
                 "identity resolver 'python' wants 'module:function', "
