@@ -62,6 +62,10 @@ item links to the details in the Admin Guide.
   host, so a proxy that rewrites `Host` would make the app's own requests
   look cross-site. See [Sessions and cross-site requests](docs/admin-guide.md#sessions-and-cross-site-requests).
 
+- **If you sign people in with Microsoft, set `MICROSOFT_TENANT`** to your
+  tenant id or a domain in your tenant. It's now required, and the shared
+  `common`, `organizations` and `consumers` endpoints are refused. See
+  [OAuth2 providers](docs/admin-guide.md#oauth2-providers).
 - **If you sign people in with Microsoft and match them by email**, add the
   optional `xms_edov` claim to the app registration, or better, match on the
   `oid` claim instead. Microsoft addresses are no longer trusted without it,
@@ -85,6 +89,11 @@ item links to the details in the Admin Guide.
   Repeated failures back off rather than retrying every tick, as other
   failures already did. See
   [The publishing worker](docs/admin-guide.md#the-publishing-worker).
+- **Look at what publishing leaves alone.** Each location now only changes
+  or deletes entries Groupthink wrote, and the preview lists anything else it
+  finds there. On its first run after the upgrade, a location that had
+  already published takes over everything under it. See
+  [Safety mechanisms](docs/admin-guide.md#safety-mechanisms).
 - **If you run more than one directory**, check that no two servers'
   source or identity branches overlap. New ones are refused, but branches
   registered before the upgrade aren't re-checked. Groups used for
@@ -101,6 +110,8 @@ item links to the details in the Admin Guide.
   already did.
 - An expression's owner must be a person or group that exists in the
   directory.
+- Administrators viewing as another user can look but not change anything
+  until they return to themselves.
 
 **New, and off unless you turn it on**
 

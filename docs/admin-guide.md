@@ -153,7 +153,7 @@ prefix:
 | `GROUPTHINK_REMOTE_USER_PATTERN` | `remote_user_pattern` | none | A regular expression the whole `REMOTE_USER` value must match. Its named groups become claims for the resolvers below. |
 | `GROUPTHINK_REMOTE_USER_RESOLVERS` | `remote_user_resolvers` | `[{"strategy": "dn", "claim": "remote_user"}]` | How a `REMOTE_USER` value is matched to a directory entry. The default takes the value as a DN. |
 | `GROUPTHINK_REMOTE_USER_HEADER` | `remote_user_header` | none | Read the value from this request header, sent by a reverse proxy, instead of from `REMOTE_USER`. See [Behind a reverse proxy](#behind-a-reverse-proxy). |
-| `GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES` | `remote_user_trusted_proxies` | none | Addresses or networks allowed to send that header, comma-separated (a list in the config file). Required with a header. |
+| `GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES` | `remote_user_trusted_proxies` | none | Addresses or networks allowed to send that header, comma-separated (a list in the config file). Required with a header. Nothing wider than an IPv4 `/8` or an IPv6 `/32` is accepted. |
 | `GROUPTHINK_SECURE_COOKIES` | — | on | Set to `0` to allow the session cookie over plain HTTP (development only) |
 
 The admin group and the identity resolvers are deliberately **not** stored
@@ -234,7 +234,7 @@ users).
 | Provider | Client ID | Client Secret | Notes |
 |---|---|---|---|
 | Google | `GOOGLE_CLIENT_ID` | `GOOGLE_CLIENT_SECRET` | — |
-| Microsoft | `MICROSOFT_CLIENT_ID` | `MICROSOFT_CLIENT_SECRET` | `MICROSOFT_TENANT` restricts sign-in to one Entra tenant; set it. See [Microsoft accounts](#microsoft-accounts) for matching people. |
+| Microsoft | `MICROSOFT_CLIENT_ID` | `MICROSOFT_CLIENT_SECRET` | `MICROSOFT_TENANT` is required: your tenant id, or a domain in your tenant. The shared `common`, `organizations` and `consumers` endpoints are refused, because they'd accept accounts from outside your organisation. See [Microsoft accounts](#microsoft-accounts) for matching people. |
 
 Register the redirect URI as `https://your-host/auth/<provider>/callback`
 (e.g. `.../auth/google/callback`) with the provider. PKCE is used
@@ -710,6 +710,18 @@ for that tick rather than queued.
   time-based lease so a crashed worker doesn't wedge the location forever.
   An administrator can break a stuck lease from the admin page as a last
   resort.
+- **Only what it wrote**: Groupthink records every entry its runs write at
+  a location, and only ever changes or deletes those. Anything else under the
+  output base DN, such as groups made by hand or another tool's output, is
+  left alone and listed in the preview. If something it didn't write sits
+  exactly where it needs to write and differs from what it would write, the
+  location's run stops and names it, rather than overwriting it. Rename or
+  remove one of the two. A group that already matches exactly is taken over,
+  which covers a run that stopped before recording what it wrote.
+
+  A location that had published before this was recorded treats everything
+  under it as its own on its first run since, because earlier runs had
+  already removed anything else there.
 - **Bulk-delete guard**: a run that would delete more than `MAX_DELETES`
   (25) entries at one location is refused unless `--allow-bulk-delete` is
   passed (or the equivalent API flag) — a sanity check against a

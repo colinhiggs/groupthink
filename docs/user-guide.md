@@ -268,3 +268,8 @@ a **Return to yourself** button. Deciding whether you're *allowed* to
 impersonate is always based on your real identity, never the person you're
 currently viewing as — so impersonating an ordinary user correctly costs
 you your admin rights for the duration, matching what they'd actually see.
+
+Viewing as someone is for looking only: you can browse, search, preview and
+open the access panel, but saving, deleting, granting access and the admin
+page's changes are turned off until you **Return to yourself**. Otherwise
+your changes would be recorded as theirs.

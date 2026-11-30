@@ -529,6 +529,77 @@ class TestFailuresBeforeWritingAreRecorded(Base):
         self.assertIsNone(store.active_run(self.conn, self.loc))
 
 
+class TestOnlyWhatItWroteIsChanged(Base):
+    def setUp(self):
+        super().setUp()
+        self.area = self.folder("area")
+        self.eng = self.expr("eng", group(ENG), parent=self.area)
+        self.loc = self.location(self.area)
+
+    def test_a_foreign_entry_survives_a_run(self):
+        ldap_client.mock_output_reset({
+            BASE: {"kind": publish.CONTAINER},
+            f"cn=handmade,{BASE}": {"kind": publish.GROUP, "members": {ALICE}},
+        })
+        r = self.only(self.apply())
+        self.assertTrue(r["applied"], r["error"])
+        self.assertIn(f"cn=handmade,{BASE}", self.target())
+        self.assertIn(f"cn=eng,{BASE}", self.target())
+
+    def test_its_own_entries_are_still_cleaned_up(self):
+        self.apply()
+        store.delete_node(self.conn, self.admin, self.eng)
+        self.conn.commit()
+        r = self.only(self.apply())
+        self.assertEqual(r["counts"]["deleted"], 1)
+        self.assertNotIn(f"cn=eng,{BASE}", self.target())
+        self.assertNotIn(config.normalize_identifier(f"cn=eng,{BASE}"),
+                         store.managed_entries(self.conn, self.loc))
+
+    def test_what_a_run_writes_is_recorded(self):
+        self.apply()
+        self.assertEqual(store.managed_entries(self.conn, self.loc),
+                         {config.normalize_identifier(BASE),
+                          config.normalize_identifier(f"cn=eng,{BASE}")})
+
+    def test_a_conflict_writes_nothing_and_is_a_failed_run(self):
+        ldap_client.mock_output_reset({
+            BASE: {"kind": publish.CONTAINER},
+            f"cn=eng,{BASE}": {"kind": publish.GROUP, "members": {ALICE}},
+        })
+        r = self.only(self.apply())
+        self.assertFalse(r["applied"])
+        self.assertEqual(self.target()[f"cn=eng,{BASE}"]["members"], {ALICE})
+        self.assertEqual(store.last_run(self.conn, self.loc)["state"], store.FAILED)
+
+    def test_a_run_that_stops_part_way_does_not_conflict_with_itself(self):
+        self.expr("mgrs", group(MANAGERS), parent=self.area)
+        written = []
+
+        class StopsAfterOne:
+            def __getattr__(self, name):
+                return getattr(ldap_client, name)
+
+            def create_group(self, dn, members, base_dn, server=None):
+                if written:
+                    raise ldap_client.WriteError("connection lost")
+                written.append(dn)
+                return ldap_client.create_group(dn, members, base_dn, server)
+
+        r = self.only(publish.apply(self.conn, ldap=StopsAfterOne()))
+        self.conn.commit()
+        self.assertIn("connection lost", r["error"])
+        r = self.only(self.apply())
+        self.assertTrue(r["applied"], r["error"])
+        self.assertEqual(r["conflicts"], [])
+
+    def test_removing_a_location_forgets_what_it_wrote(self):
+        self.apply()
+        store.delete_output_location(self.conn, self.admin, self.loc)
+        self.conn.commit()
+        self.assertEqual(store.managed_entries(self.conn, self.loc), set())
+
+
 class TestThroughTheApi(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.mkdtemp()

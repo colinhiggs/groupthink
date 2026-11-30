@@ -81,13 +81,13 @@ OAUTH_PROVIDERS = {
         "label": "Microsoft",
         "client_id_env": "MICROSOFT_CLIENT_ID",
         "client_secret_env": "MICROSOFT_CLIENT_SECRET",
-        # 'common' accepts any Entra tenant plus personal accounts. Set
-        # MICROSOFT_TENANT to a tenant id to accept only your own organisation —
-        # worth doing, because 'common' means anyone with a Microsoft account
-        # reaches the directory lookup.
+        # MICROSOFT_TENANT is required: your tenant id, or a domain in it. The
+        # shared endpoints (common, organizations, consumers) are refused: they
+        # would let any organisation's accounts, or personal ones, reach the
+        # directory lookup, and their published issuer is a template no real
+        # token matches, so sign-in through them fails anyway.
         "metadata_url": "https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration",
         "tenant_env": "MICROSOFT_TENANT",
-        "default_tenant": "common",
         "scope": "openid email profile",
     },
 }
@@ -439,6 +439,9 @@ def load(env=None):
 
 _HEADER_NAME_RE = re.compile(r"[A-Za-z0-9]+(-[A-Za-z0-9]+)*")
 
+# The widest network that may be named as trusted proxies, by IP version.
+TRUSTED_PROXY_MIN_PREFIX = {4: 8, 6: 32}
+
 
 def _resolve_remote_user_header(env, file_values, remote_user):
     """
@@ -486,11 +489,21 @@ def _resolve_remote_user_header(env, file_values, remote_user):
     networks = []
     for entry in entries:
         try:
-            networks.append(ipaddress.ip_network(entry, strict=False))
+            network = ipaddress.ip_network(entry, strict=False)
         except ValueError as e:
             raise ConfigError(
                 f"{entry!r} in {ENV_REMOTE_USER_TRUSTED_PROXIES} is not an address "
                 f"or network: {e}") from e
+        # Anything wider than this is not a set of proxies but a large part of
+        # the internet, and 0.0.0.0/0 would trust every client. A whole private
+        # range such as 10.0.0.0/8 is still allowed.
+        narrowest = TRUSTED_PROXY_MIN_PREFIX[network.version]
+        if network.prefixlen < narrowest:
+            raise ConfigError(
+                f"{entry!r} in {ENV_REMOTE_USER_TRUSTED_PROXIES} is too wide to be a set "
+                f"of proxies; name the proxies themselves, or a network of at least "
+                f"/{narrowest}.")
+        networks.append(network)
     return header, tuple(networks)
 
 
@@ -531,6 +544,9 @@ def _resolve_identity_resolvers(env, file_values, env_key=ENV_IDENTITY_RESOLVERS
     return tuple(value) if isinstance(value, list) else (value,)
 
 
+SHARED_MICROSOFT_TENANTS = {"common", "organizations", "consumers"}
+
+
 def _resolve_oauth(env):
     """
     Providers with credentials present, resolved into what Authlib needs.
@@ -551,7 +567,17 @@ def _resolve_oauth(env):
 
         metadata_url = spec["metadata_url"]
         if "{tenant}" in metadata_url:
-            tenant = env.get(spec.get("tenant_env", ""), "") or spec.get("default_tenant", "common")
+            tenant = (env.get(spec["tenant_env"]) or "").strip()
+            if not tenant:
+                raise ConfigError(
+                    f"{name} OAuth needs {spec['tenant_env']}: your tenant id, or a domain "
+                    "in your tenant, so that only your organisation's accounts can sign in")
+            if tenant.lower() in SHARED_MICROSOFT_TENANTS:
+                raise ConfigError(
+                    f"{spec['tenant_env']}={tenant} would accept accounts from outside your "
+                    "organisation; set it to your own tenant id or domain")
+            if not re.fullmatch(r"[A-Za-z0-9.-]+", tenant):
+                raise ConfigError(f"{spec['tenant_env']}={tenant!r} is not a tenant id or domain")
             metadata_url = metadata_url.format(tenant=tenant)
 
         resolved[name] = {

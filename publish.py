@@ -211,6 +211,10 @@ def preview_location(conn, location, plan_entry, evaluator, ldap=ldap_client):
         "anchor_path": store.node_path_names(conn, plan_entry["node"]),
         "skipped_subtrees": skip,
         "create": [], "update": [], "delete": [],
+        # Entries already there, matching what is wanted, that this run will
+        # record as its own; entries it did not write and will not touch; and
+        # entries it did not write but would have to change, which stop the run.
+        "adopt": [], "unmanaged": [], "conflicts": [],
         "unchanged": 0,
         "current_count": 0,
         "current_deletable": 0,
@@ -251,8 +255,20 @@ def preview_location(conn, location, plan_entry, evaluator, ldap=ldap_client):
         return report
     current = {dn: e for dn, e in current.items() if not _under_any(dn, skip)}
     report["current_count"] = len(current)
+
+    # Only entries this location's runs wrote are changed or deleted. A location
+    # published before that was recorded has no record at all, but anything
+    # foreign under it was deleted by those earlier runs, so on its first run
+    # since, everything there is taken to be its own.
+    managed = store.managed_entries(conn, location["id"])
+    adopting_all = not managed and store.has_published_before(conn, location["id"])
+    report["adopting_all"] = adopting_all
+
+    def ours(dn):
+        return adopting_all or config.normalize_identifier(dn) in managed
+
     # The base DN is never deleted, so it is not part of what a run could remove.
-    report["current_deletable"] = len([dn for dn in current if dn != base_dn])
+    report["current_deletable"] = len([dn for dn in current if dn != base_dn and ours(dn)])
 
     for dn, want in sorted(desired.items()):
         # An empty group cannot be written at all: a standard groupOfNames
@@ -271,6 +287,16 @@ def preview_location(conn, location, plan_entry, evaluator, ldap=ldap_client):
         have = current.get(dn)
         if have is None:
             report["create"].append(_entry_summary(dn, want))
+        elif not ours(dn) and (have["kind"] != want["kind"] or (
+                want["kind"] == GROUP and have["members"] != want["members"])):
+            # Something else's entry where this one belongs. Overwriting it
+            # would destroy whatever it was for, so the run stops instead.
+            report["conflicts"].append({"dn": dn, "kind": have["kind"]})
+        elif not ours(dn) and want["kind"] == GROUP:
+            # Already exactly what is wanted — most likely written by a run that
+            # stopped before recording it — so it can safely be taken over.
+            report["adopt"].append(dn)
+            report["unchanged"] += 1
         elif have["kind"] != want["kind"]:
             report["warnings"].append(
                 f"{dn} exists as a {have['kind']} but should be a {want['kind']}; "
@@ -290,8 +316,25 @@ def preview_location(conn, location, plan_entry, evaluator, ldap=ldap_client):
 
     for dn in sorted(current):
         if dn not in desired:
-            report["delete"].append(_entry_summary(dn, current[dn]))
+            if ours(dn):
+                report["delete"].append(_entry_summary(dn, current[dn]))
+            else:
+                report["unmanaged"].append(dn)
 
+    if report["unmanaged"]:
+        report["warnings"].append(
+            f"{len(report['unmanaged'])} entr{'y' if len(report['unmanaged']) == 1 else 'ies'} "
+            "under this location were not written by Groupthink and are left alone.")
+    if adopting_all:
+        # Everything that stays is this location's from now on.
+        report["adopt"] = sorted(dn for dn in current if dn in desired)
+    if report["conflicts"]:
+        names = ", ".join(c["dn"] for c in report["conflicts"][:SAMPLE_MEMBERS])
+        report["error"] = (
+            f"{len(report['conflicts'])} entr{'y' if len(report['conflicts']) == 1 else 'ies'} "
+            f"already exist where Groupthink would write, and were not written by it: "
+            f"{names}. They are not overwritten. Remove or rename them in the "
+            "directory, or rename the expression or folder in Groupthink.")
     return report
 
 
@@ -421,6 +464,13 @@ def apply_location(conn, location, plan_entry, evaluator, ldap=ldap_client,
         # whole map for every DN would still be quadratic in the size of the tree.
         desired = desired_entries(conn, plan_entry, base_dn, evaluator, skip)
 
+        # Recorded as each write happens, not at the end, so a run that stops
+        # part way still knows what it wrote. The base DN is always recorded:
+        # it is never deleted, and an empty record would otherwise read as a
+        # location published before records were kept.
+        location_id = location["id"]
+        store.mark_managed(conn, location_id, [base_dn] + report["adopt"])
+
         if not allow_bulk_delete:
             _check_delete_guard(report, max_deletes)
 
@@ -460,6 +510,7 @@ def apply_location(conn, location, plan_entry, evaluator, ldap=ldap_client,
                 continue                        # excluded by the preview already
             else:
                 ldap.create_group(dn, want["members"], base_dn, server=server)
+            store.mark_managed(conn, location_id, [dn])
             done["created"] += 1
         renew()
 
@@ -472,6 +523,7 @@ def apply_location(conn, location, plan_entry, evaluator, ldap=ldap_client,
             if not want["members"]:
                 continue                        # excluded by the preview already
             ldap.set_group_members(dn, want["members"], server=server)
+            store.mark_managed(conn, location_id, [dn])
             done["updated"] += 1
         renew()
 
@@ -479,6 +531,7 @@ def apply_location(conn, location, plan_entry, evaluator, ldap=ldap_client,
         for item in sorted(report["delete"], key=lambda d: _depth(d["dn"]), reverse=True):
             guard(item["dn"])
             ldap.delete_entry(item["dn"], server=server)
+            store.unmark_managed(conn, location_id, [item["dn"]])
             done["deleted"] += 1
 
         report["applied"] = True

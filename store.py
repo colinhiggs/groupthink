@@ -894,6 +894,34 @@ def set_publish_schedule(conn, principal, location_id, interval_seconds=_UNSET, 
         f"UPDATE output_location SET {', '.join(sets)} WHERE id = ?", args))
 
 
+# ---------------------------------------------------------------------------
+# What publishing has written (see published_entry in schema.sql)
+# ---------------------------------------------------------------------------
+
+def managed_entries(conn, location_id):
+    """Folded DNs of the entries a location's runs have written or taken over."""
+    return {r["dn_key"] for r in _rows(
+        conn, "SELECT dn_key FROM published_entry WHERE location_id = ?", (location_id,))}
+
+
+def mark_managed(conn, location_id, dns):
+    conn.executemany(
+        "INSERT OR IGNORE INTO published_entry (location_id, dn_key) VALUES (?, ?)",
+        [(location_id, _norm(dn)) for dn in dns])
+
+
+def unmark_managed(conn, location_id, dns):
+    conn.executemany(
+        "DELETE FROM published_entry WHERE location_id = ? AND dn_key = ?",
+        [(location_id, _norm(dn)) for dn in dns])
+
+
+def has_published_before(conn, location_id):
+    """Whether a run has ever succeeded here."""
+    return _row(conn, "SELECT 1 FROM publish_run WHERE location_id = ? AND state = ?",
+                (location_id, SUCCEEDED)) is not None
+
+
 def run_history(conn, location_id, limit=20):
     return _rows(conn,
                  "SELECT * FROM publish_run WHERE location_id = ? ORDER BY id DESC LIMIT ?",

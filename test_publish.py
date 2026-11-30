@@ -144,15 +144,21 @@ class TestFirstRun(Base):
                          "a dry run must leave the directory alone")
 
 
-class TestDiffAgainstExistingState(Base):
+class ExistingStateBase(Base):
     def setUp(self):
         super().setUp()
         self.area = self.folder("area")
         self.expr("eng", group(ENG), parent=self.area)
-        self.location(self.area)
+        self.loc = self.location(self.area)
 
-    def seed(self, entries):
+    def seed(self, entries, ours=True):
+        """Put entries in the target, as if earlier runs here had written them."""
         ldap_client.mock_output_reset(entries)
+        if ours:
+            store.mark_managed(self.conn, self.loc, entries)
+
+
+class TestDiffAgainstExistingState(ExistingStateBase):
 
     def test_matching_state_is_unchanged(self):
         self.seed({
@@ -195,6 +201,74 @@ class TestDiffAgainstExistingState(Base):
         })
         r = self.only(self.preview())
         self.assertTrue(any("should be a group" in w for w in r["warnings"]), r["warnings"])
+
+
+class TestEntriesGroupthinkDidNotWrite(ExistingStateBase):
+    """Something else living under an output base DN is not Groupthink's to change."""
+
+    def eng_members(self):
+        return set(ldap_client.group_members(ENG))
+
+    def test_a_foreign_entry_is_left_alone_not_deleted(self):
+        self.seed({BASE: {"kind": publish.CONTAINER},
+                   f"cn=handmade,{BASE}": {"kind": publish.GROUP, "members": {ALICE}}},
+                  ours=False)
+        r = self.only(self.preview())
+        self.assertEqual(r["delete"], [])
+        self.assertEqual(r["unmanaged"], [f"cn=handmade,{BASE}"])
+        self.assertTrue(any("left alone" in w for w in r["warnings"]))
+        self.assertIsNone(r["error"])
+
+    def test_a_foreign_group_where_one_belongs_stops_the_run(self):
+        self.seed({BASE: {"kind": publish.CONTAINER},
+                   f"cn=eng,{BASE}": {"kind": publish.GROUP, "members": {ALICE}}},
+                  ours=False)
+        r = self.only(self.preview())
+        self.assertEqual([c["dn"] for c in r["conflicts"]], [f"cn=eng,{BASE}"])
+        self.assertIn("not written by it", r["error"])
+        self.assertEqual(r["update"], [])
+
+    def test_a_foreign_entry_of_the_wrong_kind_stops_the_run(self):
+        self.seed({BASE: {"kind": publish.CONTAINER},
+                   f"cn=eng,{BASE}": {"kind": publish.CONTAINER}}, ours=False)
+        self.assertIn("not written by it", self.only(self.preview())["error"])
+
+    def test_a_foreign_group_that_already_matches_is_taken_over(self):
+        # Most likely written by a run that stopped before recording it.
+        self.seed({BASE: {"kind": publish.CONTAINER},
+                   f"cn=eng,{BASE}": {"kind": publish.GROUP, "members": self.eng_members()}},
+                  ours=False)
+        r = self.only(self.preview())
+        self.assertIsNone(r["error"])
+        self.assertEqual(r["adopt"], [f"cn=eng,{BASE}"])
+
+    def test_a_foreign_container_is_used_but_not_owned(self):
+        # An OU an administrator created for this location is fine to write into.
+        self.seed({BASE: {"kind": publish.CONTAINER}}, ours=False)
+        r = self.only(self.preview())
+        self.assertIsNone(r["error"])
+        self.assertEqual(self.dns(r["create"]), [f"cn=eng,{BASE}"])
+
+    def test_the_bulk_guard_counts_only_entries_it_could_delete(self):
+        self.seed({BASE: {"kind": publish.CONTAINER},
+                   f"cn=a,{BASE}": {"kind": publish.GROUP, "members": {ALICE}},
+                   f"cn=b,{BASE}": {"kind": publish.GROUP, "members": {ALICE}}},
+                  ours=False)
+        self.assertEqual(self.only(self.preview())["current_deletable"], 0)
+
+    def test_a_location_published_before_records_were_kept_adopts_what_is_there(self):
+        # Earlier runs already deleted anything foreign, so what remains is its own.
+        self.seed({BASE: {"kind": publish.CONTAINER},
+                   f"cn=eng,{BASE}": {"kind": publish.GROUP, "members": {ALICE}},
+                   f"cn=leftover,{BASE}": {"kind": publish.GROUP, "members": {ALICE}}},
+                  ours=False)
+        run = store.acquire_lease(self.conn, self.loc, "old-version")
+        store.complete_run(self.conn, run["id"], "old-version")
+        r = self.only(self.preview())
+        self.assertTrue(r["adopting_all"])
+        self.assertIsNone(r["error"])
+        self.assertEqual(len(r["update"]), 1)
+        self.assertEqual(self.dns(r["delete"]), [f"cn=leftover,{BASE}"])
 
 
 class TestNestedDelegationIsSkipped(Base):

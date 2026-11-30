@@ -276,6 +276,18 @@ class TestHeaderConfiguration(unittest.TestCase):
             self.load(GROUPTHINK_REMOTE_USER_HEADER="X-Remote-User",
                       GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES="10.0.0.0/24, not-an-ip")
 
+    def test_networks_too_wide_to_be_proxies_are_refused(self):
+        for wide in ("0.0.0.0/0", "::/0", "0.0.0.0/1", "10.0.0.0/7", "2001::/31"):
+            with self.assertRaises(config.ConfigError, msg=wide):
+                self.load(GROUPTHINK_REMOTE_USER_HEADER="X-Remote-User",
+                          GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES=wide)
+
+    def test_a_private_range_or_single_hosts_are_allowed(self):
+        for ok in ("10.0.0.0/8", "192.168.1.10", "2001:db8::/32", "::1"):
+            cfg = self.load(GROUPTHINK_REMOTE_USER_HEADER="X-Remote-User",
+                            GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES=ok)
+            self.assertTrue(cfg.remote_user_trusted_proxies, ok)
+
     def test_header_names_with_underscores_are_refused(self):
         with self.assertRaises(config.ConfigError):
             self.load(GROUPTHINK_REMOTE_USER_HEADER="X_Remote_User",

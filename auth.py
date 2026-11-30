@@ -331,9 +331,21 @@ def _refuse_remote_user(message):
 # Sign-in pages
 # ---------------------------------------------------------------------------
 
+# Why the last sign-in attempt failed, carried to the sign-in page in the
+# signed session rather than in the URL: a message taken from the URL could be
+# written by anyone who can get someone to follow a link, and would then appear
+# on the genuine sign-in page.
+SESSION_LOGIN_ERROR = "login_error"
+
+
+def _back_to_sign_in(message):
+    session[SESSION_LOGIN_ERROR] = message
+    return redirect(url_for("auth.login"))
+
+
 @bp.get("/login")
 def login():
-    return _login_page(error=request.args.get("error"))
+    return _login_page(error=session.pop(SESSION_LOGIN_ERROR, None))
 
 
 def _login_page(error=None, status=None):
@@ -358,7 +370,7 @@ def _login_page(error=None, status=None):
 def start(provider):
     cfg = config.current()
     if provider not in cfg.oauth:
-        return redirect(url_for("auth.login", error=f"Unknown or disabled provider: {provider}"))
+        return _back_to_sign_in("That sign-in method is not available.")
     client = oauth.create_client(provider)
     redirect_uri = url_for("auth.callback", provider=provider, _external=True)
     return client.authorize_redirect(redirect_uri)
@@ -368,7 +380,7 @@ def start(provider):
 def callback(provider):
     cfg = config.current()
     if provider not in cfg.oauth:
-        return redirect(url_for("auth.login", error=f"Unknown or disabled provider: {provider}"))
+        return _back_to_sign_in("That sign-in method is not available.")
 
     try:
         client = oauth.create_client(provider)
@@ -381,10 +393,10 @@ def callback(provider):
         who = _identity_from_claims(provider, claims)
         dn = _directory_dn_for(who, unverified_email=bool(claims.get("email")) and not who.email)
     except LoginError as e:
-        return redirect(url_for("auth.login", error=str(e)))
+        return _back_to_sign_in(str(e))
     except Exception as e:                       # provider or network failure
         log.warning("oauth callback failed for %s: %s", provider, e)
-        return redirect(url_for("auth.login", error=f"Sign-in with {provider} failed."))
+        return _back_to_sign_in(f"Sign-in with {provider} failed.")
 
     _establish_session(dn, who.email, who.name, provider)
     return redirect(url_for("index"))
@@ -466,11 +478,11 @@ def mock_login():
     """
     cfg = config.current()
     if not cfg.mock_login:
-        return redirect(url_for("auth.login", error="Development sign-in is disabled."))
+        return _back_to_sign_in("Development sign-in is disabled.")
 
     dn = (request.form.get("user_dn") or "").strip()
     if not dn or not identity_module.user_exists(dn):
-        return redirect(url_for("auth.login", error="Choose a directory user to sign in as."))
+        return _back_to_sign_in("Choose a directory user to sign in as.")
 
     display = ldap_client.member_display(dn)
     _establish_session(dn, display.get("email", ""), display.get("name", dn), MOCK_PROVIDER)

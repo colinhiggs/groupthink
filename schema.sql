@@ -415,3 +415,19 @@ CREATE TABLE IF NOT EXISTS login_session (
 );
 
 CREATE INDEX IF NOT EXISTS idx_login_session_expiry ON login_session(expires_at);
+
+-- ---------------------------------------------------------------------------
+-- What publishing has written
+-- ---------------------------------------------------------------------------
+--
+-- The entries a location's runs have created, updated or taken over, by
+-- folded DN. A run only ever changes or deletes entries listed here, so
+-- something else living under an output base DN — groups an administrator put
+-- there by hand, another tool's output — is left alone rather than deleted for
+-- not being in the tree. Cleared with its location.
+
+CREATE TABLE IF NOT EXISTS published_entry (
+    location_id  INTEGER NOT NULL REFERENCES output_location(id) ON DELETE CASCADE,
+    dn_key       TEXT    NOT NULL,
+    PRIMARY KEY (location_id, dn_key)
+);

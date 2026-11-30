@@ -198,6 +198,33 @@ def _refuse_cross_site_writes():
     return None
 
 
+# What an administrator viewing as someone else may still send: requests that
+# only read (preview and validation are POSTs because they carry a tree), and
+# the ones that change who they are viewing as.
+WHILE_IMPERSONATING = {"api_preview", "api_validate_expression", "api_resolve_leaves",
+                       "api_impersonate", "api_stop_impersonating", "auth.logout"}
+
+
+@app.before_request
+def _impersonation_is_read_only():
+    """
+    Viewing as someone else is for seeing what they see, not acting for them.
+
+    A change made while impersonating would be recorded as the impersonated
+    person's: as the owner of what was created, as who granted a permission,
+    and as who last saved a formula, which is whose access publishing then
+    checks. Recording the administrator instead would be no better, since their
+    access would then vouch for a formula saved under someone else's rights.
+    So changes are refused until they return to themselves.
+    """
+    if request.method not in UNSAFE_METHODS or not auth.impersonating():
+        return None
+    if request.endpoint in WHILE_IMPERSONATING:
+        return None
+    return jsonify({"error": "You're viewing as someone else, so changes are turned off. "
+                             "Return to yourself to make changes."}), 403
+
+
 def rdn_value(dn):
     """The value of a DN's first component: 'cn=eng,ou=x' -> 'eng'."""
     head = str(dn).split(",")[0]

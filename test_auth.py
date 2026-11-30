@@ -299,6 +299,95 @@ class TestCrossSiteWrites(Base):
         self.assertEqual(res.status_code, 200)
 
 
+class TestSignInPageMessages(Base):
+    """Only the application decides what the sign-in page says went wrong."""
+
+    def test_text_in_the_url_is_not_shown(self):
+        res = self.client.get("/login?error=Your+account+is+locked.+Call+0800+123456")
+        self.assertNotIn(b"0800 123456", res.data)
+        self.assertNotIn(b"login-error", res.data)
+
+    def test_a_real_failure_is_shown_once(self):
+        self.client.post("/auth/mock/login", data={"user_dn": "uid=ghost,dc=x"})
+        first = self.client.get("/login")
+        self.assertIn(b"Choose a directory user to sign in as.", first.data)
+        again = self.client.get("/login")
+        self.assertNotIn(b"Choose a directory user", again.data)
+
+    def test_the_redirect_carries_no_message(self):
+        res = self.client.post("/auth/mock/login", data={"user_dn": "uid=ghost,dc=x"})
+        self.assertEqual(res.status_code, 302)
+        self.assertNotIn("error", res.headers["Location"])
+
+    def test_a_made_up_provider_name_is_not_echoed(self):
+        self.client.get("/auth/Call-0800-123456/start")
+        page = self.client.get("/login")
+        self.assertNotIn(b"0800", page.data)
+        self.assertIn(b"That sign-in method is not available.", page.data)
+
+
+class TestImpersonationIsReadOnly(Base):
+    """Viewing as someone else must not be a way to act, or be recorded, as them."""
+
+    DEV = "uid=dev1,ou=people,dc=example,dc=com"     # another admin
+
+    def setUp(self):
+        super().setUp()
+        self.sign_in(ALICE)
+        self.folder = self.client.post("/api/nodes", json={"kind": "folder", "name": "area"}
+                                       ).get_json()["id"]
+
+    def view_as(self, dn):
+        res = self.client.post("/api/impersonate", json={"user_dn": dn})
+        self.assertEqual(res.status_code, 200, res.get_json())
+
+    def test_changes_are_refused_while_viewing_as_someone(self):
+        # Dev is an admin too, so this is refused for being impersonation,
+        # not for lack of rights.
+        self.view_as(self.DEV)
+        attempts = [
+            self.client.post("/api/nodes", json={"kind": "folder", "name": "x",
+                                                 "parent_id": self.folder}),
+            self.client.put(f"/api/nodes/{self.folder}", json={"name": "renamed"}),
+            self.client.delete(f"/api/nodes/{self.folder}"),
+            self.client.put("/api/permissions", json={
+                "group_dn": "cn=on-call,ou=groups,dc=example,dc=com",
+                "expression_node_id": self.folder, "access": "read"}),
+            self.client.post("/api/admin/servers", json={"name": "s", "uri": "ldap://x"}),
+        ]
+        for res in attempts:
+            self.assertEqual(res.status_code, 403)
+            self.assertIn("viewing as someone else", res.get_json()["error"])
+
+    def test_reading_still_works(self):
+        self.view_as(BOB)
+        self.assertEqual(self.client.get("/api/tree").status_code, 200)
+        # Bob may not be able to read this group; what matters is that the
+        # preview is judged on his rights, not refused for being impersonation.
+        res = self.client.post("/api/preview", json={"tree": {
+            "type": "group", "dn": "cn=engineering,ou=groups,dc=example,dc=com"}})
+        self.assertNotIn("viewing as someone else", (res.get_json() or {}).get("error", ""))
+        res = self.client.post("/api/expressions/validate", json={"expression": {
+            "type": "group", "dn": "cn=engineering,ou=groups,dc=example,dc=com"}})
+        self.assertEqual(res.status_code, 200)
+
+    def test_switching_and_returning_still_work(self):
+        self.view_as(BOB)
+        self.view_as(self.DEV)
+        self.assertEqual(self.client.delete("/api/impersonate").status_code, 200)
+
+    def test_changes_work_again_after_returning(self):
+        self.view_as(self.DEV)
+        self.client.delete("/api/impersonate")
+        res = self.client.put(f"/api/nodes/{self.folder}", json={"name": "renamed"})
+        self.assertEqual(res.status_code, 200, res.get_json())
+
+    def test_signing_out_still_works(self):
+        self.view_as(BOB)
+        self.client.post("/auth/logout")
+        self.assertEqual(self.client.get("/api/branches").status_code, 401)
+
+
 class TestImpersonation(Base):
     def test_admin_can_impersonate_and_takes_on_their_permissions(self):
         self.sign_in(ALICE)
@@ -387,9 +476,27 @@ class TestConfig(unittest.TestCase):
                            "MICROSOFT_TENANT": "contoso.onmicrosoft.com"})
         self.assertIn("contoso.onmicrosoft.com", cfg.oauth["microsoft"]["metadata_url"])
 
-    def test_microsoft_defaults_to_common(self):
-        cfg = config.load({"MICROSOFT_CLIENT_ID": "i", "MICROSOFT_CLIENT_SECRET": "s"})
-        self.assertIn("/common/", cfg.oauth["microsoft"]["metadata_url"])
+    def test_microsoft_needs_a_tenant(self):
+        with self.assertRaises(config.ConfigError) as caught:
+            config.load({"MICROSOFT_CLIENT_ID": "i", "MICROSOFT_CLIENT_SECRET": "s"})
+        self.assertIn("MICROSOFT_TENANT", str(caught.exception))
+
+    def test_the_shared_microsoft_endpoints_are_refused(self):
+        for shared in ("common", "organizations", "consumers", "Common"):
+            with self.assertRaises(config.ConfigError, msg=shared):
+                config.load({"MICROSOFT_CLIENT_ID": "i", "MICROSOFT_CLIENT_SECRET": "s",
+                             "MICROSOFT_TENANT": shared})
+
+    def test_a_tenant_id_or_domain_is_accepted(self):
+        for tenant in ("72f988bf-86f1-41af-91ab-2d7cd011db47", "contoso.onmicrosoft.com"):
+            cfg = config.load({"MICROSOFT_CLIENT_ID": "i", "MICROSOFT_CLIENT_SECRET": "s",
+                               "MICROSOFT_TENANT": tenant})
+            self.assertIn(f"/{tenant}/", cfg.oauth["microsoft"]["metadata_url"])
+
+    def test_a_tenant_cannot_change_the_metadata_address(self):
+        with self.assertRaises(config.ConfigError):
+            config.load({"MICROSOFT_CLIENT_ID": "i", "MICROSOFT_CLIENT_SECRET": "s",
+                         "MICROSOFT_TENANT": "evil.example/x?y="})
 
     def test_secret_key_marked_ephemeral_when_unset(self):
         self.assertTrue(config.load({}).secret_key_is_ephemeral)
