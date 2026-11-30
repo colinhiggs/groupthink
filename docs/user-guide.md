@@ -38,7 +38,9 @@ itself, for example with your Windows or Kerberos login. Then you're signed
 in automatically, with no Groupthink sign-in page. In that setup, **Sign out**
 signs you out of Groupthink only: the web server still knows who you are, and
 continuing signs you straight back in. To sign out completely, sign out of
-that server or close your browser.
+that server or close your browser. Always open Groupthink at the address your
+organisation gave you: reaching it any other way skips the web server, and
+you'll find yourself signed out.
 
 Your directory identity (your **uid**) appears at the top right once signed
 in. Hover or tap it to see the DN you're signed in as and the groups you
@@ -47,10 +49,13 @@ belong to — useful for checking why you can or can't see something.
 If sign-in succeeds but you land on an error saying no matching directory
 entry was found, or that your sign-in matched more than one entry, that's
 something your administrator needs to fix on their end — see them, not this
-guide.
+guide. The same goes, with web-server sign-in, for an error saying your
+sign-in is "not in the form this application is configured to accept", or
+that your request "did not come through that server".
 
-A sign-in lasts 12 hours from when you signed in, however much you use it,
-and then you're asked to sign in again. **Sign out** ends that sign-in
+A sign-in lasts 12 hours from when you signed in, however much you use it.
+Then you're asked to sign in again, or, with web-server sign-in, signed back
+in automatically. **Sign out** ends that sign-in
 completely, not just in the current tab: anyone holding a copy of it is
 signed out too. Signing out in one browser doesn't affect a separate
 sign-in in another browser or device.
