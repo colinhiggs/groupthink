@@ -234,6 +234,41 @@ def _remote_user_session_value():
     return session.get(SESSION_REMOTE_USER)
 
 
+class _UntrustedSender(Exception):
+    """The REMOTE_USER header came from somewhere that may not send it."""
+
+
+def _remote_user_value():
+    """
+    Who the server in front says this is, or "" if it says nobody.
+
+    By default that is REMOTE_USER in the WSGI environment, which only a server
+    the application runs inside can write; a client's own "Remote-User" header
+    arrives as HTTP_REMOTE_USER and is never consulted.
+
+    With a header configured, a reverse proxy sends it instead, and it is only
+    believed when the connection itself comes from a trusted proxy. The peer
+    address is REMOTE_ADDR as the WSGI server reports it — never anything from
+    X-Forwarded-For, which the client controls. The header arriving from
+    anywhere else is not ignored but refused: it means either that the
+    application can be reached around the proxy, or that someone is trying it.
+    """
+    cfg = config.current()
+    if not cfg.remote_user_header:
+        return (request.environ.get("REMOTE_USER") or "").strip()
+    raw = request.headers.get(cfg.remote_user_header)
+    if raw is None:
+        return ""
+    peer = request.environ.get("REMOTE_ADDR")
+    if not cfg.is_trusted_proxy(peer):
+        log.warning("refused %s header from %s, which is not a trusted proxy",
+                    cfg.remote_user_header, peer)
+        raise _UntrustedSender(
+            "This request says who you are in a way only the web server in front "
+            "may, but it did not come through that server.")
+    return raw.strip()
+
+
 def honour_remote_user():
     """
     Make the session agree with the REMOTE_USER the web server set.
@@ -247,14 +282,18 @@ def honour_remote_user():
     it vouched for earlier is ended rather than trusted, because a request
     without the value came some way the server does not protect.
 
-    REMOTE_USER is read from the WSGI environment, which only the server
-    writes. A client's own "Remote-User" header arrives as HTTP_REMOTE_USER and
-    is never consulted.
+    Where the value comes from is _remote_user_value's business: the WSGI
+    environment by default, or a header from a trusted reverse proxy.
     """
     if not config.current().remote_user:
         return None
-    value = (request.environ.get("REMOTE_USER") or "").strip()
     held = _remote_user_session_value()
+    try:
+        value = _remote_user_value()
+    except _UntrustedSender as e:
+        if session:
+            _end_session()
+        return _refuse_remote_user(str(e))
 
     if not value:
         if held is not None:

@@ -294,8 +294,17 @@ function renderResolvers() {
   const remote = overview.remote_user;
   if (remote) {
     box.appendChild(el("p", "admin-sub",
-      "When the web server in front sets REMOTE_USER, it is matched by" +
+      (remote.header
+        ? "When a trusted proxy sends the signed-in user, it is matched by"
+        : "When the web server in front sets REMOTE_USER, it is matched by") +
       (remote.resolvers.length > 1 ? " these, in order" : "")));
+    if (remote.header) {
+      box.appendChild(el("div", "admin-grant-row resolver-row",
+        `<span class="resolver-order">⋯</span>` +
+        `<span class="admin-name">header</span>` +
+        `<span class="admin-detail">${esc(remote.header)}, believed only from ` +
+        `${esc(remote.trusted_proxies.join(", "))}</span>`));
+    }
     if (remote.pattern) {
       box.appendChild(el("div", "admin-grant-row resolver-row",
         `<span class="resolver-order">⋯</span>` +

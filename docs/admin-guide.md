@@ -152,6 +152,8 @@ prefix:
 | `GROUPTHINK_REMOTE_USER` | `remote_user` | off | Set to `1` to sign people in from the `REMOTE_USER` a web server in front sets. See [REMOTE_USER sign-in](#sign-in-by-a-web-server-in-front-remote_user). |
 | `GROUPTHINK_REMOTE_USER_PATTERN` | `remote_user_pattern` | none | A regular expression the whole `REMOTE_USER` value must match. Its named groups become claims for the resolvers below. |
 | `GROUPTHINK_REMOTE_USER_RESOLVERS` | `remote_user_resolvers` | `[{"strategy": "dn", "claim": "remote_user"}]` | How a `REMOTE_USER` value is matched to a directory entry. The default takes the value as a DN. |
+| `GROUPTHINK_REMOTE_USER_HEADER` | `remote_user_header` | none | Read the value from this request header, sent by a reverse proxy, instead of from `REMOTE_USER`. See [Behind a reverse proxy](#behind-a-reverse-proxy). |
+| `GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES` | `remote_user_trusted_proxies` | none | Addresses or networks allowed to send that header, comma-separated (a list in the config file). Required with a header. |
 | `GROUPTHINK_SECURE_COOKIES` | — | on | Set to `0` to allow the session cookie over plain HTTP (development only) |
 
 The admin group and the identity resolvers are deliberately **not** stored
@@ -475,9 +477,10 @@ else.
   writes. A client sending its own `Remote-User` header is ignored. Make sure
   your WSGI server doesn't set `REMOTE_USER` itself from anything a client
   sends.
-- The app has to run inside the server that authenticates, for example
-  Apache with `mod_wsgi`. A `REMOTE_USER` set in Apache doesn't cross a
-  reverse proxy to a separate application server.
+- By default the app has to run inside the server that authenticates, for
+  example Apache with `mod_wsgi`. A `REMOTE_USER` set in Apache doesn't cross
+  a reverse proxy to a separate application server; for that setup, see
+  [Behind a reverse proxy](#behind-a-reverse-proxy).
 - Protect every path. A path the server doesn't protect gets no
   `REMOTE_USER`, and the application treats that request as signed out.
 - A persistent `GROUPTHINK_SECRET_KEY` is required, and mock login is off
@@ -509,6 +512,72 @@ from app import app as application
 Secrets such as `GROUPTHINK_SECRET_KEY` and bind passwords are read from the
 environment only, so set them in the `.wsgi` file from somewhere only the
 application can read, or in the daemon process's own environment.
+
+#### Behind a reverse proxy
+
+When Apache authenticates and then proxies to a separate application server,
+such as gunicorn, it has to pass the signed-in user along as a request
+header. Anyone who can reach the application server directly could send that
+header too, so Groupthink only believes it from addresses you name:
+
+```bash
+export GROUPTHINK_REMOTE_USER=1
+export GROUPTHINK_REMOTE_USER_HEADER=X-Remote-User
+export GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES=127.0.0.1
+```
+
+- The header is believed only when the connection's own peer address,
+  `REMOTE_ADDR` as the WSGI server reports it, is a trusted proxy.
+  `X-Forwarded-For` is never consulted, since the client controls it.
+- If the header arrives from any other address, the request is refused with
+  403 and any session is ended. That means either the application can be
+  reached around the proxy, or someone is trying it.
+- In this mode `REMOTE_USER` in the environment is ignored. The pattern,
+  resolvers and session rules are the same as above.
+- The header name may use letters, digits and hyphens only. Many servers file
+  `X_Remote_User` and `X-Remote-User` under the same name, so a client could
+  otherwise send the underscore spelling past a proxy that only replaces the
+  hyphenated one.
+
+The proxy is what makes this safe, so set it up to:
+
+1. **Replace the header, never append to it**, so a value the client sent
+   can't survive alongside the real one. Strip the underscore spelling too.
+2. **Pass the original `Host` header through**, or the application's
+   [cross-site check](#sessions-and-cross-site-requests) refuses its own
+   pages' requests.
+3. **Be the only way in.** Bind the application server to an address only
+   the proxy can reach, such as `127.0.0.1`.
+
+```apache
+<Location />
+    AuthType GSSAPI
+    AuthName "Groupthink"
+    Require valid-user
+
+    RequestHeader unset X_Remote_User
+    RequestHeader set X-Remote-User expr=%{REMOTE_USER}
+</Location>
+
+ProxyPreserveHost On
+ProxyPass        / http://127.0.0.1:8000/
+ProxyPassReverse / http://127.0.0.1:8000/
+```
+
+```bash
+gunicorn --bind 127.0.0.1:8000 app:app
+```
+
+`RequestHeader ... expr=` needs Apache 2.4.10 or later.
+
+Trusting `127.0.0.1` means trusting everything that runs on that machine:
+any local process can connect to the application server and send the header.
+Run it on a host where only trusted software runs, or put the proxy on its
+own address and trust only that.
+
+Once it's running, check both sides: signing in through Apache should work,
+and the application server shouldn't be reachable from anywhere except the
+proxy.
 
 ## Permissions and the admin group
 

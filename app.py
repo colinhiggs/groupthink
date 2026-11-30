@@ -468,6 +468,8 @@ def _remote_user_summary():
     if not cfg.remote_user:
         return None
     return {
+        "header": cfg.remote_user_header,
+        "trusted_proxies": [str(n) for n in cfg.remote_user_trusted_proxies],
         "pattern": cfg.remote_user_pattern.pattern if cfg.remote_user_pattern else None,
         "resolvers": _resolver_summary(identity.configured_remote_user_resolvers),
     }

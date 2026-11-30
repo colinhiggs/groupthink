@@ -12,6 +12,8 @@ one key of a shared config file without having to copy the whole thing.
     GROUPTHINK_REMOTE_USER         1 to sign people in from the web server's REMOTE_USER
     GROUPTHINK_REMOTE_USER_PATTERN regex a REMOTE_USER value must match (optional)
     GROUPTHINK_REMOTE_USER_RESOLVERS  how a REMOTE_USER value becomes a DN (JSON)
+    GROUPTHINK_REMOTE_USER_HEADER  read the value from this request header instead
+    GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES  addresses allowed to send that header
 
 The config file uses the same names without the prefix, lowercased:
 
@@ -30,6 +32,7 @@ admin page — see identity.py, which is also where the resolver list is
 interpreted and validated.
 """
 
+import ipaddress
 import json
 import os
 import re
@@ -46,6 +49,8 @@ ENV_IDENTITY_RESOLVERS = "GROUPTHINK_IDENTITY_RESOLVERS"
 ENV_REMOTE_USER = "GROUPTHINK_REMOTE_USER"
 ENV_REMOTE_USER_PATTERN = "GROUPTHINK_REMOTE_USER_PATTERN"
 ENV_REMOTE_USER_RESOLVERS = "GROUPTHINK_REMOTE_USER_RESOLVERS"
+ENV_REMOTE_USER_HEADER = "GROUPTHINK_REMOTE_USER_HEADER"
+ENV_REMOTE_USER_TRUSTED_PROXIES = "GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES"
 
 DEFAULT_ADMIN_GROUP = "cn=groupthink-admins,ou=groups,dc=example,dc=com"
 DEFAULT_DATABASE = "groupthink.db"
@@ -309,6 +314,21 @@ class Config:
     remote_user_pattern: object = None      # a compiled re.Pattern, or None
     remote_user_resolvers: tuple = ()
 
+    # Where the value comes from. None means REMOTE_USER in the WSGI
+    # environment, which only a server the application runs inside can set.
+    # A header name means a reverse proxy sends it, and then it is only
+    # believed from a connection whose peer is one of the trusted proxies.
+    remote_user_header: str = None
+    remote_user_trusted_proxies: tuple = ()  # ipaddress networks
+
+    def is_trusted_proxy(self, address):
+        """Whether a connection from `address` may say who someone is."""
+        try:
+            ip = ipaddress.ip_address((address or "").strip())
+        except ValueError:
+            return False
+        return any(ip in network for network in self.remote_user_trusted_proxies)
+
     @property
     def has_real_sign_in(self):
         """Whether anything other than mock login can sign people in."""
@@ -376,6 +396,7 @@ def load(env=None):
     oauth = _resolve_oauth(env)
     remote_user = str(pick(ENV_REMOTE_USER, "remote_user", "0")).lower() not in ("0", "false", "no")
     remote_user_pattern = _resolve_remote_user_pattern(env, file_values)
+    remote_user_header, trusted_proxies = _resolve_remote_user_header(env, file_values, remote_user)
 
     # Mock login defaults on only against the mock directory with no real
     # sign-in configured — the evaluation setup, where there is nothing else
@@ -411,7 +432,66 @@ def load(env=None):
         remote_user_pattern=remote_user_pattern,
         remote_user_resolvers=_resolve_identity_resolvers(
             env, file_values, ENV_REMOTE_USER_RESOLVERS, "remote_user_resolvers"),
+        remote_user_header=remote_user_header,
+        remote_user_trusted_proxies=trusted_proxies,
     )
+
+
+_HEADER_NAME_RE = re.compile(r"[A-Za-z0-9]+(-[A-Za-z0-9]+)*")
+
+
+def _resolve_remote_user_header(env, file_values, remote_user):
+    """
+    The header a reverse proxy sends the signed-in user in, and the proxies
+    allowed to send it — or (None, ()) to read REMOTE_USER from the environment.
+
+    A header can be sent by anyone who can reach the application, so naming one
+    without saying which proxies may send it is refused: that would let any
+    client sign in as anyone. Header names with underscores are refused too.
+    Many servers file X_Remote_User and X-Remote-User under the same WSGI key,
+    so a client could send the underscore spelling straight past a proxy that
+    only replaces the hyphenated one.
+    """
+    header = (env.get(ENV_REMOTE_USER_HEADER) or file_values.get("remote_user_header") or "").strip()
+    raw = env.get(ENV_REMOTE_USER_TRUSTED_PROXIES)
+    if raw is None or raw == "":
+        raw = file_values.get("remote_user_trusted_proxies")
+    if not header:
+        if raw:
+            raise ConfigError(
+                f"{ENV_REMOTE_USER_TRUSTED_PROXIES} is set but {ENV_REMOTE_USER_HEADER} is "
+                "not; trusted proxies only mean something for a header.")
+        return None, ()
+    if not remote_user:
+        raise ConfigError(
+            f"{ENV_REMOTE_USER_HEADER} is set but REMOTE_USER sign-in is off; "
+            f"set {ENV_REMOTE_USER}=1 as well.")
+    if not _HEADER_NAME_RE.fullmatch(header):
+        raise ConfigError(
+            f"{header!r} cannot be the REMOTE_USER header: use letters, digits and "
+            "hyphens only, such as X-Remote-User.")
+
+    if isinstance(raw, str):
+        entries = [p.strip() for p in raw.split(",")]
+    elif isinstance(raw, list):
+        entries = [str(p).strip() for p in raw]
+    else:
+        entries = []
+    entries = [e for e in entries if e]
+    if not entries:
+        raise ConfigError(
+            f"{ENV_REMOTE_USER_HEADER} needs {ENV_REMOTE_USER_TRUSTED_PROXIES}: the "
+            "addresses of the proxies allowed to send it. Without that, anyone who "
+            "can reach this application could send the header and sign in as anyone.")
+    networks = []
+    for entry in entries:
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError as e:
+            raise ConfigError(
+                f"{entry!r} in {ENV_REMOTE_USER_TRUSTED_PROXIES} is not an address "
+                f"or network: {e}") from e
+    return header, tuple(networks)
 
 
 def _resolve_remote_user_pattern(env, file_values):

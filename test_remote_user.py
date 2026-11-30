@@ -240,6 +240,140 @@ class TestTemplateTransform(Base):
         self.assertEqual(r.status_code, 403)
 
 
+# ---------------------------------------------------------------------------
+# The value comes in a header from a reverse proxy
+# ---------------------------------------------------------------------------
+
+PROXY = "10.0.0.5"
+HEADER_MODE = {
+    "GROUPTHINK_REMOTE_USER_HEADER": "X-Remote-User",
+    "GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES": "10.0.0.0/24, ::1",
+}
+
+
+class TestHeaderConfiguration(unittest.TestCase):
+    def tearDown(self):
+        config.reload()
+
+    def load(self, **env):
+        return config.load({"GROUPTHINK_REMOTE_USER": "1", **env})
+
+    def test_a_header_needs_trusted_proxies(self):
+        with self.assertRaises(config.ConfigError) as caught:
+            self.load(GROUPTHINK_REMOTE_USER_HEADER="X-Remote-User")
+        self.assertIn("TRUSTED_PROXIES", str(caught.exception))
+
+    def test_a_header_needs_remote_user_sign_in(self):
+        with self.assertRaises(config.ConfigError):
+            config.load(dict(HEADER_MODE))
+
+    def test_trusted_proxies_without_a_header_is_a_mistake(self):
+        with self.assertRaises(config.ConfigError):
+            self.load(GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES="10.0.0.1")
+
+    def test_a_bad_address_is_refused(self):
+        with self.assertRaises(config.ConfigError):
+            self.load(GROUPTHINK_REMOTE_USER_HEADER="X-Remote-User",
+                      GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES="10.0.0.0/24, not-an-ip")
+
+    def test_header_names_with_underscores_are_refused(self):
+        with self.assertRaises(config.ConfigError):
+            self.load(GROUPTHINK_REMOTE_USER_HEADER="X_Remote_User",
+                      GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES="10.0.0.1")
+
+    def test_trusted_proxies_can_come_from_the_config_file(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"remote_user": True, "remote_user_header": "X-Remote-User",
+                           "remote_user_trusted_proxies": ["127.0.0.1", "10.0.0.0/8"]}, fh)
+            cfg = config.load({config.ENV_CONFIG_FILE: path})
+        self.assertEqual(cfg.remote_user_header, "X-Remote-User")
+        self.assertTrue(cfg.is_trusted_proxy("10.1.2.3"))
+        self.assertFalse(cfg.is_trusted_proxy("192.168.0.1"))
+
+    def test_trust_is_by_address(self):
+        cfg = self.load(**HEADER_MODE)
+        self.assertTrue(cfg.is_trusted_proxy(PROXY))
+        self.assertTrue(cfg.is_trusted_proxy("::1"))
+        self.assertFalse(cfg.is_trusted_proxy("10.0.1.5"))
+        self.assertFalse(cfg.is_trusted_proxy(None))
+        self.assertFalse(cfg.is_trusted_proxy("garbage"))
+
+
+class TestHeaderFromAProxy(Base):
+    env = HEADER_MODE
+
+    def via(self, path="/api/branches", user=None, peer=PROXY, environ=None, **kwargs):
+        headers = {"X-Remote-User": user} if user is not None else {}
+        environ_base = {"REMOTE_ADDR": peer, **(environ or {})}
+        return self.client.get(path, headers=headers, environ_base=environ_base, **kwargs)
+
+    def test_a_trusted_proxy_signs_the_person_in(self):
+        self.assertEqual(self.via(user=ALICE).status_code, 200)
+        self.assertEqual(self.session_value("user_dn"), ALICE)
+
+    def test_the_header_from_anywhere_else_is_refused(self):
+        r = self.via(user=ALICE, peer="192.0.2.10")
+        self.assertEqual(r.status_code, 403)
+        self.assertIn("did not come through that server", r.get_json()["error"])
+        self.assertIsNone(self.session_value("user_dn"))
+
+    def test_a_forwarded_for_header_does_not_make_a_client_trusted(self):
+        r = self.client.get("/api/branches",
+                            headers={"X-Remote-User": ALICE, "X-Forwarded-For": PROXY},
+                            environ_base={"REMOTE_ADDR": "192.0.2.10"})
+        self.assertEqual(r.status_code, 403)
+
+    def test_an_untrusted_header_ends_an_existing_session(self):
+        self.via(user=ALICE)
+        self.assertEqual(self.via(user=BOB, peer="192.0.2.10").status_code, 403)
+        self.assertEqual(self.via().status_code, 401)
+
+    def test_the_environment_value_is_not_used_in_header_mode(self):
+        r = self.via(environ={"REMOTE_USER": ALICE})
+        self.assertEqual(r.status_code, 401)
+
+    def test_no_header_from_the_proxy_ends_the_session(self):
+        self.via(user=ALICE)
+        self.assertEqual(self.via().status_code, 401)
+
+    def test_a_different_header_value_switches_the_session(self):
+        self.via(user=ALICE)
+        self.via(user=BOB)
+        self.assertEqual(self.session_value("user_dn"), BOB)
+
+    def test_an_ipv6_proxy_is_trusted_when_listed(self):
+        self.assertEqual(self.via(user=ALICE, peer="::1").status_code, 200)
+
+    def test_requests_without_the_header_from_elsewhere_are_just_signed_out(self):
+        self.assertEqual(self.via(peer="192.0.2.10").status_code, 401)
+
+
+class TestHeaderWithATransform(Base):
+    env = {**HEADER_MODE, **KERBEROS}
+
+    def test_the_pattern_and_resolvers_still_apply(self):
+        r = self.client.get("/api/branches", headers={"X-Remote-User": "bob@EXAMPLE.COM"},
+                            environ_base={"REMOTE_ADDR": PROXY})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.session_value("user_dn"), BOB)
+
+
+class TestAdminPageInHeaderMode(Base):
+    env = HEADER_MODE
+
+    def test_the_header_and_proxies_are_shown(self):
+        environ = {"REMOTE_ADDR": PROXY}
+        headers = {"X-Remote-User": ALICE}
+        self.client.get("/api/branches", headers=headers, environ_base=environ)
+        overview = self.client.get("/api/admin/overview", headers=headers,
+                                   environ_base=environ).get_json()
+        self.assertEqual(overview["remote_user"]["header"], "X-Remote-User")
+        self.assertEqual(overview["remote_user"]["trusted_proxies"], ["10.0.0.0/24", "::1/128"])
+
+
 class TestAdminPage(Base):
     env = KERBEROS
 
