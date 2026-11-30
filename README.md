@@ -36,9 +36,10 @@ out.
 
 ## Upgrading from a version before November 2026
 
-A security review in November 2026 (commits `0598dfa` to `82ac2be`) tightened
-several defaults. An existing deployment may need some of the following
-before it works as it did. Each item links to the details in the Admin Guide.
+A security review in November 2026 tightened several defaults, and two new
+sign-in options followed (commits `0598dfa` to `403b04d`). An existing
+deployment may need some of the following before it works as it did. Each
+item links to the details in the Admin Guide.
 
 **Do before you upgrade**
 
@@ -69,6 +70,12 @@ before it works as it did. Each item links to the details in the Admin Guide.
   stops its location's run with an error naming it. Restore that person's
   access, or have someone who can read the sources save it again. See
   [Safety mechanisms](docs/admin-guide.md#safety-mechanisms).
+- **Expect failed runs in the run history.** A publishing run that fails
+  before writing anything, because an expression can't be evaluated or the
+  target directory can't be reached, is now recorded as a failed run.
+  Repeated failures back off rather than retrying every tick, as other
+  failures already did. See
+  [The publishing worker](docs/admin-guide.md#the-publishing-worker).
 - **If you run more than one directory**, check that no two servers'
   source or identity branches overlap. New ones are refused, but branches
   registered before the upgrade aren't re-checked. Groups used for
@@ -85,3 +92,15 @@ before it works as it did. Each item links to the details in the Admin Guide.
   already did.
 - An expression's owner must be a person or group that exists in the
   directory.
+
+**New, and off unless you turn it on**
+
+- **Sign-in by a web server in front.** If Apache or another server already
+  authenticates people, Groupthink can accept its `REMOTE_USER`
+  (`GROUPTHINK_REMOTE_USER=1`). It can also accept a header from a reverse
+  proxy you name (`GROUPTHINK_REMOTE_USER_HEADER` with
+  `GROUPTHINK_REMOTE_USER_TRUSTED_PROXIES`). An optional pattern and
+  resolvers turn the value into a directory entry. Like an OAuth provider,
+  it needs a persistent `GROUPTHINK_SECRET_KEY`, and mock login alongside it
+  needs the unsafe override. See
+  [Sign-in by a web server in front](docs/admin-guide.md#sign-in-by-a-web-server-in-front-remote_user).
