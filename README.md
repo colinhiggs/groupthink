@@ -114,7 +114,7 @@ item links to the details in the Admin Guide.
 - Administrators viewing as another user can look but not change anything
   until they return to themselves.
 
-**New, and off unless you turn it on**
+**New, and optional**
 
 - **Sign-in by a web server in front.** If Apache or another server already
   authenticates people, Groupthink can accept its `REMOTE_USER`
@@ -125,3 +125,11 @@ item links to the details in the Admin Guide.
   it needs a persistent `GROUPTHINK_SECRET_KEY`, and mock login alongside it
   needs the unsafe override. See
   [Sign-in by a web server in front](docs/admin-guide.md#sign-in-by-a-web-server-in-front-remote_user).
+- **A container image and Kubernetes guide.** The `Dockerfile` builds an
+  image that runs Groupthink under gunicorn as an unprivileged user, with
+  its database on a `/data` volume and no secrets inside. The admin guide
+  covers running it in Kubernetes, with secrets passed from a Secret that's
+  encrypted at rest. To move an existing installation into a container,
+  copy its database file into the volume as `/data/groupthink.db`, and keep
+  the same `GROUPTHINK_SECRET_KEY` and bind password variables. See
+  [Running in Kubernetes](docs/admin-guide.md#running-in-kubernetes).
